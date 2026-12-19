@@ -237,11 +237,26 @@ function mapProductRow(row) {
   };
 }
 
+const BAD_IMG_RX = /(sbonus|s-bonus|bonus|sticker|badge|cashback|no_photo|placeholder|sprite|installment|credit|halyk|freedom|jusan|logo|banner|\.svg(\?|$))/i;
+
 function isMissingOrPlaceholderImg(imgUrl, categoryId) {
   const s = String(imgUrl || '').trim();
   if (!s || !s.startsWith('http')) return true;
+  if (BAD_IMG_RX.test(s)) return true;
   if (categoryId !== 'smartphones' && s.includes(OLD_DEFAULT_IMG_PART)) return true;
   return false;
+}
+
+async function handleGetProductsBatch(url, env) {
+  const rawIds = String(url.searchParams.get('ids') || '').trim();
+  const ids = [...new Set(rawIds.split(',').map((x) => parseInt(x, 10)).filter((n) => n > 0))].slice(0, 50);
+  if (!ids.length) return jsonRes({ items: [] });
+
+  const ph = ids.map(() => '?').join(',');
+  const res = await env.DB.prepare(`SELECT * FROM master_products WHERE id IN (${ph})`).bind(...ids).all();
+  const byId = new Map((res.results || []).map((r) => [r.id, mapProductRow(r)]));
+  const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
+  return jsonRes({ items: ordered }, 200, 10);
 }
 
 // ============================================================================
@@ -255,16 +270,17 @@ async function handleAdminThin(request, url, env) {
   const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10)));
   const offset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10));
 
-  let cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%') OR p.specs_json = '{}' OR length(p.specs_json) < 45)";
-  if (mode === 'photos') cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%'))";
+  const badPhotoSql = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%') OR lower(p.img_url) LIKE '%sbonus%' OR lower(p.img_url) LIKE '%bonus%' OR lower(p.img_url) LIKE '%sticker%' OR lower(p.img_url) LIKE '%badge%' OR lower(p.img_url) LIKE '%cashback%' OR lower(p.img_url) LIKE '%logo%' OR lower(p.img_url) LIKE '%banner%' OR lower(p.img_url) LIKE '%.svg%')";
+  let cond = `(${badPhotoSql} OR p.specs_json = '{}' OR length(p.specs_json) < 45)`;
+  if (mode === 'photos') cond = badPhotoSql;
   else if (mode === 'thin') cond = "(p.specs_json = '{}' OR length(p.specs_json) < 45)";
 
   const [cntRow, listRes] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM master_products p WHERE ${cond}`).first(),
     env.DB.prepare(
       `SELECT p.id, p.title, p.brand, p.category_id, p.img_url, p.specs_json,
-         (SELECT o.store_id FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_store_id,
-         (SELECT o.url FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_url
+         (SELECT o.store_id FROM store_offers o WHERE o.product_id = p.id ORDER BY CASE o.store_id WHEN 'technodom' THEN 1 WHEN 'shopkz' THEN 2 WHEN 'sulpak' THEN 3 ELSE 4 END, o.is_stale ASC LIMIT 1) AS sample_store_id,
+         (SELECT GROUP_CONCAT(o.url, '|||') FROM (SELECT url FROM store_offers WHERE product_id = p.id ORDER BY CASE store_id WHEN 'technodom' THEN 1 WHEN 'shopkz' THEN 2 WHEN 'sulpak' THEN 3 ELSE 4 END, is_stale ASC LIMIT 4) o) AS offer_urls
        FROM master_products p WHERE ${cond}
        ORDER BY p.offers_count DESC, p.popularity DESC, p.id ASC LIMIT ? OFFSET ?`
     ).bind(limit, offset).all()
@@ -275,10 +291,11 @@ async function handleAdminThin(request, url, env) {
     items: (listRes.results || []).map((r) => {
       let specs = {};
       try { specs = JSON.parse(r.specs_json || '{}'); } catch {}
+      const urls = String(r.offer_urls || '').split('|||').filter((u) => u.startsWith('http'));
       return {
         id: r.id, title: r.title, brand: r.brand, categoryId: r.category_id, imgUrl: r.img_url,
         needsPhoto: isMissingOrPlaceholderImg(r.img_url, r.category_id), specs,
-        storeId: r.sample_store_id || '', url: r.sample_url || ''
+        storeId: r.sample_store_id || '', url: urls[0] || '', urls
       };
     })
   });
@@ -310,7 +327,7 @@ async function handleAdminEnrich(request, env) {
     if (!cur) { skipped++; continue; }
 
     const newImg = String(u.imgUrl || '').trim();
-    const fixPhoto = newImg.startsWith('http') && isMissingOrPlaceholderImg(cur.img_url, cur.category_id);
+    const fixPhoto = newImg.startsWith('http') && !BAD_IMG_RX.test(newImg) && isMissingOrPlaceholderImg(cur.img_url, cur.category_id);
 
     let oldSpecs = {};
     try { oldSpecs = JSON.parse(cur.specs_json || '{}'); } catch {}
@@ -391,7 +408,7 @@ async function handleBulkIngest(request, env, ctx, origin) {
       const specsObj = (raw.specs && typeof raw.specs === 'object') ? raw.specs : {};
       const specsText = Object.entries(specsObj).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
       const rawImg = String(raw.imgUrl || '').trim();
-      const cleanImg = rawImg.startsWith('http') ? rawImg.slice(0, 500) : '';
+      const cleanImg = (rawImg.startsWith('http') && !BAD_IMG_RX.test(rawImg)) ? rawImg.slice(0, 500) : '';
 
       validMap.set(matchKey, {
         matchKey,
@@ -965,7 +982,7 @@ export default {
           const row = await env.DB.prepare("SELECT value FROM system_state WHERE key = 'schema_version'").first();
           return jsonRes({
             ok: true,
-            version: '3.5.0',
+            version: '3.6.0',
             schema: row ? row.value : 'unknown',
             telegram: Boolean(env.TELEGRAM_BOT_TOKEN)
           });
@@ -977,6 +994,8 @@ export default {
         if (pathname === '/api/admin/enrich' && request.method === 'POST') return await handleAdminEnrich(request, env);
         if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
         if (pathname === '/api/suggest' && request.method === 'GET') return await handleSuggest(url, env);
+
+        if (pathname === '/api/products/batch' && request.method === 'GET') return await handleGetProductsBatch(url, env);
 
         const prodMatch = pathname.match(/^\/api\/products\/([^/]+)$/);
         if (prodMatch && request.method === 'GET') return await handleGetProductDetail(decodeURIComponent(prodMatch[1]), env);

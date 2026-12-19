@@ -69,7 +69,7 @@ function extractBestImage(htmlBlock, baseOrigin, preferredHostRx = null) {
   for (const rx of patterns) {
     for (const m of htmlBlock.matchAll(rx)) {
       let raw = m[1].split(',')[0].trim().split(/\s+/)[0];
-      if (!raw || /data:image|spacer|pixel|logo|icon|sprite|no_photo|placeholder|badge|gift|sticker/i.test(raw)) continue;
+      if (!raw || /data:image|spacer|pixel|logo|icon|sprite|no_photo|placeholder|badge|gift|sticker|sbonus|s-bonus|bonus|cashback|credit|installment|halyk|freedom|jusan|banner|promo|\.svg(\?|$)/i.test(raw)) continue;
       if (raw.startsWith('//')) raw = 'https:' + raw;
       else if (raw.startsWith('/')) raw = baseOrigin + raw;
       if (!raw.startsWith('http')) continue;
@@ -310,7 +310,7 @@ export const ADAPTERS = {
         if (seen.has(keyId)) continue;
         seen.add(keyId);
 
-        const imgUrl = extractBestImage(blk, 'https://www.sulpak.kz', /(pscloud|sulpak|cdn)/i);
+        const imgUrl = extractBestImage(blk, 'https://www.sulpak.kz', /(cms\/Photo|object\.pscloud\.io\/cms|cdn\.sulpak\.kz\/p\/)/i);
 
         const rawSpecs = {};
         const descM = blk.match(/class=["'][^"']*product__item-description[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);

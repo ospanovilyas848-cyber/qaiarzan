@@ -1,10 +1,6 @@
 /**
- * QaiArzan 3.4 — Обогатитель карточек (Enricher)
- *
- * Режимы запуска:
- *   node harvester/enrich.js --photos-only          (починит все карточки без фото со страниц магазинов)
- *   node harvester/enrich.js --title-only           (за 10 сек заполнит характеристики у всех 2333 карточек)
- *   node harvester/enrich.js --deep --limit=150     (зайдёт на страницы магазинов за полными таблицами характеристик)
+ * QaiArzan 4.1 — Обогатитель фото и характеристик (Enricher)
+ * Заменяет пустые фото и промо-стикеры (S·BONUS и др.) на настоящие фото товаров со страниц магазинов.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +29,8 @@ const BROWSER_HEADERS = {
   'Accept-Language': 'ru-RU,ru;q=0.9,kk;q=0.8'
 };
 
+const BAD_IMG_RX = /(sbonus|s-bonus|bonus|sticker|badge|cashback|no_photo|placeholder|logo|icon|sprite|installment|credit|halyk|freedom|jusan|favicon|banner|promo|\.svg(\?|$))/i;
+
 function parseArgs(argv) {
   const out = {};
   for (const a of argv.slice(2)) {
@@ -51,7 +49,12 @@ function decodeHtml(s) {
     .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-async function fetchStorePageData(url, storeId) {
+function isGoodImg(u) {
+  const s = String(u || '').trim();
+  return s.startsWith('http') && !BAD_IMG_RX.test(s);
+}
+
+async function fetchStorePageData(url) {
   if (!url || !url.startsWith('http')) return { imgUrl: '', specs: {} };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 9000);
@@ -63,12 +66,7 @@ async function fetchStorePageData(url, storeId) {
     let imgUrl = '';
     const specs = {};
 
-    // 1. og:image / JSON-LD image
-    const ogM = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["'](https?:\/\/[^"']+)["']/i)
-      || html.match(/<meta[^>]+content=["'](https?:\/\/[^"']+)["'][^>]+property=["']og:image["']/i);
-    if (ogM && !/logo|placeholder|no_photo|favicon/i.test(ogM[1])) imgUrl = ogM[1];
-
-    // 2. JSON-LD Product (image + additionalProperty)
+    // 1. JSON-LD Product (самый точный источник фото и характеристик)
     for (const m of html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
       try {
         const obj = JSON.parse(m[1].trim());
@@ -76,8 +74,11 @@ async function fetchStorePageData(url, storeId) {
         for (const node of list) {
           if (node?.['@type'] !== 'Product') continue;
           if (!imgUrl && node.image) {
-            const cand = Array.isArray(node.image) ? node.image[0] : (typeof node.image === 'object' ? node.image.url : node.image);
-            if (cand && String(cand).startsWith('http')) imgUrl = cand;
+            const imgs = Array.isArray(node.image) ? node.image : [node.image];
+            for (const candRaw of imgs) {
+              const cand = typeof candRaw === 'object' ? candRaw.url : candRaw;
+              if (isGoodImg(cand)) { imgUrl = cand; break; }
+            }
           }
           if (Array.isArray(node.additionalProperty)) {
             for (const p of node.additionalProperty) {
@@ -88,7 +89,28 @@ async function fetchStorePageData(url, storeId) {
       } catch {}
     }
 
-    // 3. Таблицы характеристик (shop.kz / sulpak / alser)
+    // 2. og:image
+    if (!imgUrl) {
+      const ogM = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["'](https?:\/\/[^"']+)["']/i)
+        || html.match(/<meta[^>]+content=["'](https?:\/\/[^"']+)["'][^>]+property=["']og:image["']/i);
+      if (ogM && isGoodImg(ogM[1])) imgUrl = ogM[1];
+    }
+
+    // 3. Прямой поиск реального CDN-фото товара (Sulpak pscloud / shop.kz iblock / Technodom f3 / Alser)
+    if (!imgUrl) {
+      const cdnPatterns = [
+        /(https?:\/\/object\.pscloud\.io\/cms\/cms\/Photo\/[^"'\s<>]+\.(?:webp|jpg|jpeg|png))/i,
+        /(https?:\/\/static\.shop\.kz\/upload\/(?:iblock|resize_cache)\/[^"'\s<>]+\.(?:webp|jpg|jpeg|png))/i,
+        /(https?:\/\/api\.technodom\.kz\/f3\/api\/v1\/images\/[^"'\s<>]+\.(?:webp|jpg|jpeg|png))/i,
+        /(https?:\/\/(?:img|s3s)\.alser\.kz\/[^"'\s<>]+\.(?:webp|jpg|jpeg|png))/i
+      ];
+      for (const rx of cdnPatterns) {
+        const cm = html.match(rx);
+        if (cm && isGoodImg(cm[1])) { imgUrl = cm[1]; break; }
+      }
+    }
+
+    // 4. Таблицы характеристик
     const rowPatterns = [
       /<tr[^>]*>\s*<t[hd][^>]*>([\s\S]{2,120}?)<\/t[hd]>\s*<td[^>]*>([\s\S]{1,180}?)<\/td>\s*<\/tr>/gi,
       /<dt[^>]*>([\s\S]{2,120}?)<\/dt>\s*<dd[^>]*>([\s\S]{1,180}?)<\/dd>/gi,
@@ -137,33 +159,40 @@ async function main() {
   const args = parseArgs(process.argv);
   const photosOnly = Boolean(args['photos-only']);
   const deep = Boolean(args.deep) || photosOnly;
-  const maxItems = parseInt(args.limit || (photosOnly ? '100' : (deep ? '150' : '2500')), 10);
+  const maxItems = parseInt(args.limit || (photosOnly ? '600' : (deep ? '150' : '2500')), 10);
   const mode = photosOnly ? 'photos' : 'thin';
 
-  console.log(`\n✨ Запуск Enricher QaiArzan 3.4: режим=${photosOnly ? 'photos-only (deep)' : (deep ? 'deep-pages' : 'title-only')}, лимит=${maxItems}`);
+  console.log(`\n✨ Запуск Enricher QaiArzan 4.1: режим=${photosOnly ? 'photos-only (чистим S-Bonus и пустые фото)' : (deep ? 'deep-pages' : 'title-only')}, лимит=${maxItems}`);
 
   let offset = 0;
   let processed = 0;
   let totalPhotos = 0;
   let totalSpecs = 0;
+  const seenIds = new Set();
 
   while (processed < maxItems) {
-    const pageSize = Math.min(100, maxItems - processed);
+    const pageSize = Math.min(80, maxItems - processed);
     const data = await apiGet(`/api/admin/thin?mode=${mode}&limit=${pageSize}&offset=${offset}`);
-    const items = data.items || [];
+    const items = (data.items || []).filter((x) => !seenIds.has(x.id));
     if (!items.length) break;
 
-    if (offset === 0) console.log(`   Найдено кандидатов в D1: ${data.total}`);
+    if (processed === 0) console.log(`   Найдено карточек для исправления в D1: ${data.total}`);
 
     const updates = [];
     for (const it of items) {
+      seenIds.add(it.id);
       let pageImg = '';
       let pageSpecs = {};
-      if (deep && it.url) {
-        const fetched = await fetchStorePageData(it.url, it.storeId);
-        pageImg = fetched.imgUrl;
-        pageSpecs = fetched.specs;
-        process.stdout.write(`   [${processed + 1}/${Math.min(data.total, maxItems)}] ${it.storeId}: ${it.title.slice(0, 42)}   \r`);
+      const urls = (Array.isArray(it.urls) && it.urls.length) ? it.urls : (it.url ? [it.url] : []);
+
+      if (deep && urls.length) {
+        for (const u of urls) {
+          const fetched = await fetchStorePageData(u);
+          if (!pageImg && fetched.imgUrl) pageImg = fetched.imgUrl;
+          pageSpecs = { ...fetched.specs, ...pageSpecs };
+          if (pageImg && (photosOnly || Object.keys(pageSpecs).length >= 4)) break;
+        }
+        process.stdout.write(`   [${processed + 1}/${Math.min(data.total, maxItems)}] ${pageImg ? '📷' : '⏳'} ${it.title.slice(0, 44)}   \r`);
       }
 
       const normSpecs = normalizeSpecs(pageSpecs, it.categoryId, it.title, it.brand);
@@ -177,21 +206,20 @@ async function main() {
       if (processed >= maxItems) break;
     }
 
-    // Отправляем в D1 пачками по 50
-    for (let i = 0; i < updates.length; i += 50) {
-      const res = await apiPost('/api/admin/enrich', { updates: updates.slice(i, i + 50) });
+    for (let i = 0; i < updates.length; i += 40) {
+      const res = await apiPost('/api/admin/enrich', { updates: updates.slice(i, i + 40) });
       totalPhotos += res.updatedPhotos || 0;
       totalSpecs += res.updatedSpecs || 0;
     }
 
-    // Сдвигаем offset (для оставшихся, если часть осталась короткой)
-    offset += items.length;
+    // Если в режиме photos часть товаров исправилась, они сами выходят из выборки; смещаем offset только на неисправленные
+    offset += Math.max(1, items.length - updates.filter((u) => u.imgUrl).length);
     if (!deep) {
       process.stdout.write(`   Обработано: ${processed}/${Math.min(data.total, maxItems)} | обновлено спеков: ${totalSpecs}   \r`);
     }
   }
 
-  console.log(`\n\n✅ Обогащение завершено! Исправлено фото: ${totalPhotos}, дополнено характеристик: ${totalSpecs}\n`);
+  console.log(`\n\n✅ Обогащение завершено! Заменено фото: ${totalPhotos}, дополнено характеристик: ${totalSpecs}\n`);
 }
 
 main().catch((err) => { console.error('❌ Ошибка Enricher:', err.message); process.exit(1); });
