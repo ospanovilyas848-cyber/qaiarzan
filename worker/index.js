@@ -1,5 +1,5 @@
 /**
- * QaiArzan 3.2 — Cloudflare Worker API (D1 + FTS5 + Delta-Only Bulk Ingest + SEO Sitemap)
+ * QaiArzan 3.4 — Cloudflare Worker API (D1 + FTS5 + Delta-Only + Enrich API + Dynamic Category Facets + SEO)
  */
 import { STORES, STORE_MAP, ALL_CATEGORIES, CAT_MAP } from '../shared/catalog-config.js';
 
@@ -10,10 +10,52 @@ const JSON_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization'
 };
 
+const OLD_DEFAULT_IMG_PART = '187210n1.webp';
+
+// Какие характеристики показывать в умном фильтре для каждой категории
+const CATEGORY_FACET_KEYS = {
+  smartphones: ['Память', 'ОЗУ', 'Цвет', 'Стандарт связи'],
+  tablets: ['Память', 'ОЗУ', 'Экран', 'Цвет'],
+  smartwatches: ['Цвет', 'Экран'],
+  powerbanks: ['Аккумулятор', 'Мощность', 'Цвет'],
+  chargers: ['Мощность', 'Цвет'],
+  laptops: ['Процессор', 'ОЗУ', 'Память', 'Видеокарта', 'Экран'],
+  monitors: ['Экран', 'Частота экрана', 'Матрица', 'Разрешение'],
+  pcs: ['Процессор', 'Видеокарта', 'ОЗУ', 'Память'],
+  tvs: ['Экран', 'Разрешение', 'Матрица'],
+  gpus: ['Видеопамять', 'Видеокарта'],
+  cpus: ['Процессор'],
+  ram: ['ОЗУ', 'Тип памяти'],
+  ssd: ['Память', 'Интерфейс'],
+  hdd: ['Память'],
+  psu: ['Мощность'],
+  headphones: ['Шумоподавление', 'Цвет'],
+  gaming_headsets: ['Шумоподавление', 'Цвет'],
+  routers: ['Беспроводная связь'],
+  fridges: ['Разморозка', 'Объём', 'Цвет'],
+  washers: ['Загрузка', 'Цвет'],
+  robots: ['Мощность', 'Цвет'],
+  microwaves: ['Объём', 'Мощность', 'Цвет'],
+  kettles: ['Объём', 'Мощность', 'Цвет'],
+  steamers: ['Мощность', 'Цвет'],
+  stylers: ['Мощность', 'Цвет']
+};
+
+const ALLOWED_SPEC_KEYS = new Set(Object.values(CATEGORY_FACET_KEYS).flat());
+
 function jsonRes(data, status = 200, cacheSeconds = 0) {
   const headers = { ...JSON_HEADERS };
   if (cacheSeconds > 0) headers['Cache-Control'] = `public, max-age=${cacheSeconds}`;
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+function checkAdminAuth(request, env) {
+  const secret = env.INGEST_SECRET;
+  if (!secret) return { ok: false, res: jsonRes({ error: 'Не задан INGEST_SECRET' }, 500) };
+  if ((request.headers.get('Authorization') || '') !== `Bearer ${secret}`) {
+    return { ok: false, res: jsonRes({ error: 'Неверный токен авторизации' }, 401) };
+  }
+  return { ok: true };
 }
 
 const EN_TO_RU = {
@@ -101,15 +143,147 @@ function mapProductRow(row) {
   };
 }
 
+function isMissingOrPlaceholderImg(imgUrl, categoryId) {
+  const s = String(imgUrl || '').trim();
+  if (!s || !s.startsWith('http')) return true;
+  if (categoryId !== 'smartphones' && s.includes(OLD_DEFAULT_IMG_PART)) return true;
+  return false;
+}
+
 // ============================================================================
-// DELTA-ONLY BULK INGEST API (Экономия до 90% записей D1)
+// ADMIN: СПИСОК КАРТОЧЕК БЕЗ ФОТО ИЛИ С КОРОТКИМИ ХАРАКТЕРИСТИКАМИ + ОБОГАЩЕНИЕ
+// ============================================================================
+async function handleAdminThin(request, url, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
+
+  const mode = (url.searchParams.get('mode') || 'all').trim(); // photos | thin | all
+  const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10)));
+  const offset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10));
+
+  let cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%') OR p.specs_json = '{}' OR length(p.specs_json) < 45)";
+  if (mode === 'photos') {
+    cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%'))";
+  } else if (mode === 'thin') {
+    cond = "(p.specs_json = '{}' OR length(p.specs_json) < 45)";
+  }
+
+  const [cntRow, listRes] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM master_products p WHERE ${cond}`).first(),
+    env.DB.prepare(
+      `SELECT p.id, p.title, p.brand, p.category_id, p.img_url, p.specs_json,
+         (SELECT o.store_id FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_store_id,
+         (SELECT o.url FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_url
+       FROM master_products p
+       WHERE ${cond}
+       ORDER BY p.offers_count DESC, p.popularity DESC, p.id ASC
+       LIMIT ? OFFSET ?`
+    ).bind(limit, offset).all()
+  ]);
+
+  return jsonRes({
+    total: cntRow ? cntRow.cnt : 0,
+    items: (listRes.results || []).map((r) => {
+      let specs = {};
+      try { specs = JSON.parse(r.specs_json || '{}'); } catch {}
+      return {
+        id: r.id,
+        title: r.title,
+        brand: r.brand,
+        categoryId: r.category_id,
+        imgUrl: r.img_url,
+        needsPhoto: isMissingOrPlaceholderImg(r.img_url, r.category_id),
+        specs,
+        storeId: r.sample_store_id || '',
+        url: r.sample_url || ''
+      };
+    })
+  });
+}
+
+async function handleAdminEnrich(request, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
+
+  let body;
+  try { body = await request.json(); } catch { return jsonRes({ error: 'Некорректный JSON' }, 400); }
+  const updates = Array.isArray(body.updates) ? body.updates.slice(0, 60) : [];
+  if (!updates.length) return jsonRes({ ok: true, updatedPhotos: 0, updatedSpecs: 0, skipped: 0 });
+
+  const ids = updates.map((u) => parseInt(u.id, 10)).filter(Boolean);
+  if (!ids.length) return jsonRes({ ok: true, updatedPhotos: 0, updatedSpecs: 0, skipped: updates.length });
+
+  const curRes = await env.DB.prepare(
+    `SELECT id, category_id, img_url, specs_json FROM master_products WHERE id IN (${ids.map(() => '?').join(',')})`
+  ).bind(...ids).all();
+  const byId = new Map((curRes.results || []).map((r) => [r.id, r]));
+
+  const stmts = [];
+  let updatedPhotos = 0;
+  let updatedSpecs = 0;
+  let skipped = 0;
+
+  for (const u of updates) {
+    const id = parseInt(u.id, 10);
+    const cur = byId.get(id);
+    if (!cur) { skipped++; continue; }
+
+    const newImg = String(u.imgUrl || '').trim();
+    const fixPhoto = newImg.startsWith('http') && isMissingOrPlaceholderImg(cur.img_url, cur.category_id);
+
+    let oldSpecs = {};
+    try { oldSpecs = JSON.parse(cur.specs_json || '{}'); } catch {}
+    const incomingSpecs = (u.specs && typeof u.specs === 'object') ? u.specs : {};
+    const mergedSpecs = { ...oldSpecs };
+    let addedSpecKeys = 0;
+    for (const [k, v] of Object.entries(incomingSpecs)) {
+      const ck = String(k || '').trim().slice(0, 50);
+      const cv = String(v || '').trim().slice(0, 140);
+      if (!ck || !cv || cv === '-') continue;
+      if (!mergedSpecs[ck]) {
+        mergedSpecs[ck] = cv;
+        addedSpecKeys++;
+      }
+      if (Object.keys(mergedSpecs).length >= 18) break;
+    }
+
+    const fixSpecs = addedSpecKeys > 0;
+    if (!fixPhoto && !fixSpecs) { skipped++; continue; }
+
+    if (fixPhoto && fixSpecs) {
+      const specsText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
+      stmts.push(
+        env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?')
+          .bind(newImg.slice(0, 500), JSON.stringify(mergedSpecs), specsText, id)
+      );
+      updatedPhotos++;
+      updatedSpecs++;
+    } else if (fixPhoto) {
+      stmts.push(
+        env.DB.prepare('UPDATE master_products SET img_url = ? WHERE id = ?')
+          .bind(newImg.slice(0, 500), id)
+      );
+      updatedPhotos++;
+    } else {
+      const specsText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
+      stmts.push(
+        env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?')
+          .bind(JSON.stringify(mergedSpecs), specsText, id)
+      );
+      updatedSpecs++;
+    }
+  }
+
+  if (stmts.length > 0) await env.DB.batch(stmts);
+  return jsonRes({ ok: true, updatedPhotos, updatedSpecs, skipped });
+}
+
+// ============================================================================
+// DELTA-ONLY BULK INGEST API v3.4
 // ============================================================================
 async function handleBulkIngest(request, env) {
-  const secret = env.INGEST_SECRET;
-  if (!secret) return jsonRes({ error: 'Не задан INGEST_SECRET' }, 500);
-  if ((request.headers.get('Authorization') || '') !== `Bearer ${secret}`) {
-    return jsonRes({ error: 'Неверный токен авторизации' }, 401);
-  }
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
 
   const startedAt = Date.now();
   let body;
@@ -120,14 +294,14 @@ async function handleBulkIngest(request, env) {
   const items = Array.isArray(body.items) ? body.items : [];
 
   if (!STORE_MAP[storeId]) return jsonRes({ error: `Неизвестный storeId: ${storeId}` }, 400);
-  if (items.length === 0) return jsonRes({ ok: true, received: 0, created: 0, updatedOffers: 0, skipped: 0 });
+  if (items.length === 0) return jsonRes({ ok: true, received: 0, created: 0, updatedOffers: 0, enriched: 0, skipped: 0 });
   if (items.length > 200) return jsonRes({ error: 'Максимум 200 товаров в пачке' }, 400);
 
   const storeInfo = STORE_MAP[storeId];
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const dayDate = nowIso.slice(0, 10);
-  const refreshThresholdIso = new Date(nowMs - 96 * 3600 * 1000).toISOString(); // 4 дня
+  const refreshThresholdIso = new Date(nowMs - 96 * 3600 * 1000).toISOString();
 
   const validMap = new Map();
   let skipped = 0;
@@ -147,7 +321,10 @@ async function handleBulkIngest(request, env) {
     const prev = validMap.get(matchKey);
     if (!prev || price < prev.price) {
       const specsObj = (raw.specs && typeof raw.specs === 'object') ? raw.specs : {};
-      const specsText = Object.entries(specsObj).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 400);
+      const specsText = Object.entries(specsObj).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
+      const rawImg = String(raw.imgUrl || '').trim();
+      const cleanImg = rawImg.startsWith('http') ? rawImg.slice(0, 500) : '';
+
       validMap.set(matchKey, {
         matchKey,
         slug: String(raw.slug || matchKey).replace(/[^a-z0-9-]+/gi, '-').replace(/^-|-$/g, '').slice(0, 90),
@@ -157,7 +334,7 @@ async function handleBulkIngest(request, env) {
         brand: String(raw.brand || 'KZ').trim().slice(0, 50) || 'KZ',
         categoryId: catId,
         catName: CAT_MAP[catId],
-        imgUrl: String(raw.imgUrl || '').trim() || 'https://static.shop.kz/upload/iblock/e36/tjy6bzwzkz0xeenqkgnziwxi4p081egc/187210n1.webp',
+        imgUrl: cleanImg,
         specsObj,
         specsText,
         externalId: String(raw.externalId || matchKey).slice(0, 80),
@@ -173,10 +350,9 @@ async function handleBulkIngest(request, env) {
 
   const batchItems = Array.from(validMap.values());
   if (batchItems.length === 0) {
-    return jsonRes({ ok: true, received: items.length, created: 0, updatedOffers: 0, skipped });
+    return jsonRes({ ok: true, received: items.length, created: 0, updatedOffers: 0, enriched: 0, skipped });
   }
 
-  // 1. Поиск существующих master_products (чтения почти бесплатны — 5 млн/день!)
   const matchKeys = batchItems.map((x) => x.matchKey);
   const eans = batchItems.map((x) => x.gtinEan).filter(Boolean);
   const mpns = batchItems.map((x) => x.mpn).filter(Boolean);
@@ -186,7 +362,7 @@ async function handleBulkIngest(request, env) {
   const existingByMpn = new Map();
 
   const mkRes = await env.DB.prepare(
-    `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE match_key IN (${matchKeys.map(() => '?').join(',')})`
+    `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE match_key IN (${matchKeys.map(() => '?').join(',')})`
   ).bind(...matchKeys).all();
   for (const r of (mkRes.results || [])) {
     existingByKey.set(r.match_key, r);
@@ -196,14 +372,14 @@ async function handleBulkIngest(request, env) {
 
   if (eans.length > 0) {
     const eRes = await env.DB.prepare(
-      `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE gtin_ean IN (${eans.map(() => '?').join(',')})`
+      `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE gtin_ean IN (${eans.map(() => '?').join(',')})`
     ).bind(...eans).all();
     for (const r of (eRes.results || [])) if (r.gtin_ean) existingByEan.set(r.gtin_ean, r);
   }
 
   if (mpns.length > 0) {
     const mRes = await env.DB.prepare(
-      `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE mpn IN (${mpns.map(() => '?').join(',')})`
+      `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE mpn IN (${mpns.map(() => '?').join(',')})`
     ).bind(...mpns).all();
     for (const r of (mRes.results || [])) if (r.mpn) existingByMpn.set(r.mpn, r);
   }
@@ -222,10 +398,27 @@ async function handleBulkIngest(request, env) {
     if (found) {
       resolvedProductIds.set(it.matchKey, found.id);
       existingPids.push(found.id);
-      if ((!found.specs_json || found.specs_json === '{}') && it.specsText.length > 3) {
+
+      const needImgFix = Boolean(it.imgUrl) && isMissingOrPlaceholderImg(found.img_url, found.category_id);
+      let oldSpecs = {};
+      try { oldSpecs = JSON.parse(found.specs_json || '{}'); } catch {}
+      const oldKeysCount = Object.keys(oldSpecs).length;
+      const mergedSpecs = { ...it.specsObj, ...oldSpecs };
+      const needSpecsEnrich = Object.keys(mergedSpecs).length > oldKeysCount;
+
+      if (needImgFix && needSpecsEnrich) {
+        const mergedText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
+        enrichStmts.push(
+          env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?')
+            .bind(it.imgUrl, JSON.stringify(mergedSpecs), mergedText, found.id)
+        );
+      } else if (needImgFix) {
+        enrichStmts.push(env.DB.prepare('UPDATE master_products SET img_url = ? WHERE id = ?').bind(it.imgUrl, found.id));
+      } else if (needSpecsEnrich) {
+        const mergedText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
         enrichStmts.push(
           env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?')
-            .bind(JSON.stringify(it.specsObj), it.specsText, found.id)
+            .bind(JSON.stringify(mergedSpecs), mergedText, found.id)
         );
       }
     } else {
@@ -235,8 +428,6 @@ async function handleBulkIngest(request, env) {
 
   if (enrichStmts.length > 0) await env.DB.batch(enrichStmts);
 
-  // 2. Читаем текущие предложения этого магазина для существующих товаров,
-  // чтобы НЕ перезаписывать те, у которых цена и наличие НЕ изменились!
   const existingOfferByPid = new Map();
   if (existingPids.length > 0) {
     const uniqEx = [...new Set(existingPids)];
@@ -246,7 +437,6 @@ async function handleBulkIngest(request, env) {
     for (const o of (exOffRes.results || [])) existingOfferByPid.set(o.product_id, o);
   }
 
-  // 3. Вставляем только действительно новые master_products
   const newlyInsertedPids = new Set();
   if (toInsert.length > 0) {
     const insertStmts = toInsert.map((it, idx) => {
@@ -273,7 +463,6 @@ async function handleBulkIngest(request, env) {
     }
   }
 
-  // 4. Пишем в store_offers ТОЛЬКО новые или реально изменившиеся цены
   const offerStmts = [];
   const needAggRecalcPids = new Set();
   const newHistoryStmts = [];
@@ -291,7 +480,6 @@ async function handleBulkIngest(request, env) {
       prevOff.is_stale === 0 &&
       prevOff.updated_at >= refreshThresholdIso
     ) {
-      // Цена и наличие не изменились — 0 записей в D1!
       unchangedSkipped++;
       continue;
     }
@@ -315,7 +503,6 @@ async function handleBulkIngest(request, env) {
     );
 
     if (newlyInsertedPids.has(pid)) {
-      // Для только что созданного товара агрегаты уже заданы — пишем только точку истории
       newHistoryStmts.push(
         env.DB.prepare(
           `INSERT OR IGNORE INTO price_history (product_id, day_date, min_price, avg_price, offers_count) VALUES (?, ?, ?, ?, 1)`
@@ -329,7 +516,6 @@ async function handleBulkIngest(request, env) {
   if (offerStmts.length > 0) await env.DB.batch(offerStmts);
   if (newHistoryStmts.length > 0) await env.DB.batch(newHistoryStmts);
 
-  // 5. Пересчитываем агрегаты ТОЛЬКО для существующих карточек, где реально изменилась цена/добавился магазин
   const pidList = Array.from(needAggRecalcPids);
   if (pidList.length > 0) {
     const [aggRes, alertsCntRow] = await Promise.all([
@@ -389,7 +575,7 @@ async function handleBulkIngest(request, env) {
   }
 
   const durationMs = Date.now() - startedAt;
-  if (offerStmts.length > 0 || toInsert.length > 0) {
+  if (offerStmts.length > 0 || toInsert.length > 0 || enrichStmts.length > 0) {
     await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO ingest_logs (store_id, source_type, received_count, created_products, updated_offers, skipped_count, duration_ms, status, created_at)
@@ -402,25 +588,20 @@ async function handleBulkIngest(request, env) {
   }
 
   return jsonRes({
-    ok: true,
-    storeId,
-    received: items.length,
-    created: toInsert.length,
-    updatedOffers: offerStmts.length,
-    unchangedSkipped,
-    skipped,
-    durationMs
+    ok: true, storeId, received: items.length, created: toInsert.length,
+    updatedOffers: offerStmts.length, enriched: enrichStmts.length, unchangedSkipped, skipped, durationMs
   });
 }
 
 // ============================================================================
-// ПОИСК И КАТАЛОГ (FTS5 + ФИЛЬТРЫ + MULTI-STORE)
+// ПОИСК И КАТАЛОГ + УМНЫЕ КАТЕГОРИЙНЫЕ ФИЛЬТРЫ (FACETS)
 // ============================================================================
 async function handleGetProducts(url, env) {
   const qRaw = (url.searchParams.get('q') || '').trim();
   const cat = (url.searchParams.get('cat') || 'all').trim();
   const brandsParam = (url.searchParams.get('brands') || '').trim();
   const storesParam = (url.searchParams.get('stores') || '').trim();
+  const specParams = url.searchParams.getAll('spec'); // формат: Ключ::Значение
   const minPriceParam = parseInt(url.searchParams.get('minPrice') || '', 10);
   const maxPriceParam = parseInt(url.searchParams.get('maxPrice') || '', 10);
   const inStockOnly = url.searchParams.get('inStock') !== '0';
@@ -458,11 +639,31 @@ async function handleGetProducts(url, env) {
       binds.push(...bList);
     }
   }
+
   if (storesParam) {
     const sList = storesParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 11);
     if (sList.length) {
       where.push(`EXISTS (SELECT 1 FROM store_offers o WHERE o.product_id = p.id AND o.is_stale = 0 AND o.store_id IN (${sList.map(() => '?').join(',')}))`);
       binds.push(...sList);
+    }
+  }
+
+  // Фильтрация по характеристикам категории (группируем по ключу: внутри ключа OR, между ключами AND)
+  if (specParams.length > 0) {
+    const byKey = new Map();
+    for (const sp of specParams.slice(0, 24)) {
+      const idx = sp.indexOf('::');
+      if (idx <= 0) continue;
+      const k = sp.slice(0, idx).trim();
+      const v = sp.slice(idx + 2).trim();
+      if (!ALLOWED_SPEC_KEYS.has(k) || !v) continue;
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push(v);
+    }
+    for (const [k, vals] of byKey.entries()) {
+      const jsonPath = `$."${k}"`;
+      where.push(`json_extract(p.specs_json, ?) IN (${vals.map(() => '?').join(',')})`);
+      binds.push(jsonPath, ...vals);
     }
   }
 
@@ -477,7 +678,21 @@ async function handleGetProducts(url, env) {
 
   const offset = (page - 1) * perPage;
 
-  const [countRow, listRes, totalProdsRow, totalOffersRow, multiRow, catCountsRes, brandsRes, lastSyncRow] = await Promise.all([
+  // Загружаем фасеты характеристик, если выбрана конкретная категория
+  const facetKeys = (cat && cat !== 'all' && CATEGORY_FACET_KEYS[cat]) ? CATEGORY_FACET_KEYS[cat] : [];
+  const facetPromises = facetKeys.map((k) => {
+    const jp = `$."${k}"`;
+    return env.DB.prepare(
+      `SELECT json_extract(specs_json, ?) AS val, COUNT(*) AS cnt
+       FROM master_products
+       WHERE category_id = ? AND in_stock = 1 AND json_extract(specs_json, ?) IS NOT NULL AND json_extract(specs_json, ?) != ''
+       GROUP BY val
+       ORDER BY cnt DESC
+       LIMIT 10`
+    ).bind(jp, cat, jp, jp).all().then((r) => ({ key: k, values: (r.results || []).filter((x) => x.val) }));
+  });
+
+  const [countRow, listRes, totalProdsRow, totalOffersRow, multiRow, catCountsRes, brandsRes, lastSyncRow, ...facetResults] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt ${fromClause}${whereSql}`).bind(...binds).first(),
     env.DB.prepare(`SELECT p.* ${fromClause}${whereSql} ${orderSql} LIMIT ? OFFSET ?`).bind(...binds, perPage, offset).all(),
     env.DB.prepare('SELECT COUNT(*) AS cnt FROM master_products').first(),
@@ -489,12 +704,14 @@ async function handleGetProducts(url, env) {
         ? 'SELECT brand, COUNT(*) AS cnt FROM master_products WHERE category_id = ? GROUP BY brand ORDER BY cnt DESC LIMIT 24'
         : 'SELECT brand, COUNT(*) AS cnt FROM master_products GROUP BY brand ORDER BY cnt DESC LIMIT 24'
     ).bind(...(cat && cat !== 'all' ? [cat] : [])).all(),
-    env.DB.prepare("SELECT value FROM system_state WHERE key = 'last_ingest_at'").first()
+    env.DB.prepare("SELECT value FROM system_state WHERE key = 'last_ingest_at'").first(),
+    ...facetPromises
   ]);
 
   const total = countRow ? countRow.cnt : 0;
   const catCounts = {};
   for (const r of (catCountsRes.results || [])) catCounts[r.category_id] = r.cnt;
+  const specFacets = facetResults.filter((f) => f.values && f.values.length >= 2);
 
   return jsonRes({
     items: (listRes.results || []).map(mapProductRow),
@@ -506,6 +723,7 @@ async function handleGetProducts(url, env) {
       lastSync: lastSyncRow ? lastSyncRow.value : null
     },
     brands: brandsRes.results || [],
+    specFacets,
     catCounts
   }, 200, 15);
 }
@@ -520,13 +738,13 @@ async function handleSuggest(url, env) {
   let products = [];
   if (ftsQuery) {
     const res = await env.DB.prepare(
-      `SELECT p.id, p.slug, p.title, p.cat_name, p.img_url, p.min_price, p.offers_count
+      `SELECT p.id, p.slug, p.title, p.category_id, p.cat_name, p.img_url, p.min_price, p.offers_count
        FROM products_fts f JOIN master_products p ON p.id = f.rowid
        WHERE products_fts MATCH ?
        ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC LIMIT 6`
     ).bind(ftsQuery).all();
     products = (res.results || []).map((r) => ({
-      id: r.id, slug: r.slug, title: r.title, catName: r.cat_name, img: r.img_url, minPrice: r.min_price, offersCount: r.offers_count
+      id: r.id, slug: r.slug, title: r.title, cat: r.category_id, catName: r.cat_name, img: r.img_url, minPrice: r.min_price, offersCount: r.offers_count
     }));
   }
   return jsonRes({ categories: matchedCats, products }, 200, 15);
@@ -598,9 +816,11 @@ export default {
       try {
         if (pathname === '/api/health') {
           const row = await env.DB.prepare("SELECT value FROM system_state WHERE key = 'schema_version'").first();
-          return jsonRes({ ok: true, version: '3.2.0', schema: row ? row.value : 'unknown' });
+          return jsonRes({ ok: true, version: '3.4.0', schema: row ? row.value : 'unknown' });
         }
         if (pathname === '/api/admin/ingest' && request.method === 'POST') return await handleBulkIngest(request, env);
+        if (pathname === '/api/admin/thin' && request.method === 'GET') return await handleAdminThin(request, url, env);
+        if (pathname === '/api/admin/enrich' && request.method === 'POST') return await handleAdminEnrich(request, env);
         if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
         if (pathname === '/api/suggest' && request.method === 'GET') return await handleSuggest(url, env);
 
@@ -694,10 +914,9 @@ export default {
     }
 
     if (env.ASSETS) return env.ASSETS.fetch(request);
-    return new Response('QaiArzan 3.2 API ready', { status: 200 });
+    return new Response('QaiArzan 3.4 API ready', { status: 200 });
   },
 
-  // Лёгкий Cron: помечает устаревшими предложения старше 7 дней (чтобы не конфликтовать с Delta-Only)
   async scheduled(event, env, ctx) {
     if (!env.DB) return;
     ctx.waitUntil((async () => {

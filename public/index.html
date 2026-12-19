@@ -547,6 +547,7 @@
           </div>
         </div>
 
+        <div id="specFiltersContainer"></div>
         <div class="filter-block">
           <span class="filter-label">Бренды</span>
           <div class="check-list" id="brandFilters"></div>
@@ -757,7 +758,7 @@
     }
 
     const state = {
-      query: '', cat: 'all', brands: new Set(), stores: new Set(),
+      query: '', cat: 'all', brands: new Set(), stores: new Set(), specs: new Set(),
       priceMin: '', priceMax: '', inStockOnly: true, dropOnly: false, multiOnly: false,
       sort: 'popular', view: 'grid', page: 1, perPage: 24,
       city: localStorage.getItem('qa3_city') || 'Балхаш',
@@ -889,6 +890,7 @@
       if (state.cat !== 'all') params.set('cat', state.cat);
       if (state.brands.size) params.set('brands', [...state.brands].join(','));
       if (state.stores.size) params.set('stores', [...state.stores].join(','));
+      state.specs.forEach((sv) => params.append('spec', sv));
       if (state.priceMin) params.set('minPrice', state.priceMin);
       if (state.priceMax) params.set('maxPrice', state.priceMax);
       params.set('inStock', state.inStockOnly ? '1' : '0');
@@ -909,6 +911,23 @@
         document.getElementById('heroMultiCount').textContent = Number(data.stats?.multiStoreProducts || 0).toLocaleString('ru-RU');
         document.getElementById('heroMultiBtn').classList.toggle('active', state.multiOnly);
 
+                const specBox = document.getElementById('specFiltersContainer');
+        if (specBox) {
+          const facets = data.specFacets || [];
+          specBox.innerHTML = facets.map((f) => `
+            <div class="filter-block">
+              <span class="filter-label">${esc(f.key)}</span>
+              <div class="check-list">
+                ${f.values.map((v) => {
+                  const token = `${f.key}::${v.val}`;
+                  return `<label class="check-item">
+                    <span class="check-left"><input type="checkbox" ${state.specs.has(token) ? 'checked' : ''} onchange="toggleSpecFilter('${esc(token).replace(/'/g, "\\'")}')" /><span>${esc(v.val)}</span></span>
+                    <span class="check-count">${v.cnt}</span>
+                  </label>`;
+                }).join('')}
+              </div>
+            </div>`).join('');
+        }
         document.getElementById('brandFilters').innerHTML = (data.brands || []).map((b) => `
           <label class="check-item">
             <span class="check-left"><input type="checkbox" ${state.brands.has(b.brand) ? 'checked' : ''} onchange="toggleBrand('${esc(b.brand)}')" /><span>${esc(b.brand)}</span></span>
@@ -1012,7 +1031,8 @@
     }
 
     window.goToPage = (p) => { state.page = p; loadProducts(true); window.scrollTo({ top: 120, behavior: 'smooth' }); };
-    window.selectCategory = (catId) => { state.cat = catId; state.page = 1; state.brands.clear(); renderQuickChips(); loadProducts(true); syncUrlParams(); closeModal('catalogModal'); };
+    window.toggleSpecFilter = (tok) => { state.specs.has(tok) ? state.specs.delete(tok) : state.specs.add(tok); state.page = 1; loadProducts(true); };
+    window.selectCategory = (catId) => { state.cat = catId; state.page = 1; state.brands.clear(); state.specs.clear(); renderQuickChips(); loadProducts(true); syncUrlParams(); closeModal('catalogModal'); };
     window.toggleBrand = (b) => { state.brands.has(b) ? state.brands.delete(b) : state.brands.add(b); state.page = 1; loadProducts(true); };
     window.toggleStoreFilter = (id) => { state.stores.has(id) ? state.stores.delete(id) : state.stores.add(id); state.page = 1; loadProducts(true); };
     window.toggleFav = (id) => { state.favs.has(id) ? state.favs.delete(id) : state.favs.add(id); saveLocal(); loadProducts(false); };
@@ -1033,7 +1053,7 @@
     };
 
     window.resetAllFilters = () => {
-      state.query = ''; state.cat = 'all'; state.brands.clear(); state.stores.clear();
+      state.query = ''; state.cat = 'all'; state.brands.clear(); state.stores.clear(); state.specs.clear();
       state.priceMin = ''; state.priceMax = ''; state.inStockOnly = true; state.dropOnly = false; state.multiOnly = false; state.page = 1;
       document.getElementById('searchInput').value = '';
       document.getElementById('searchClearBtn').classList.remove('show');
