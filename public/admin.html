@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>QaiArzan Admin — Панель управления</title>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f4f5f7; --surface: #fff; --tile: #f6f7f9; --text: #111827; --muted: #6b7280;
+      --border: rgba(17,24,39,0.08); --graphite: #111827; --emerald: #059669; --emerald-soft: #ecfdf5; --red: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: 'Manrope', sans-serif; background: var(--bg); color: var(--text); font-size: 14.5px; }
+    .container { width: min(1320px, calc(100% - 32px)); margin: 0 auto; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 20; }
+    .topbar-inner { height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; text-decoration: none; color: var(--text); }
+    .mark { width: 36px; height: 36px; border-radius: 10px; background: var(--graphite); color: #fff; display: grid; place-items: center; font-size: 20px; }
+    .btn { height: 38px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--border); background: #fff; font-weight: 700; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; text-decoration: none; color: var(--text); }
+    .btn:hover { background: var(--tile); }
+    .btn-dark { background: var(--graphite); color: #fff; border-color: var(--graphite); }
+    .btn-dark:hover { background: #1f2937; }
+    .btn-emerald { background: var(--emerald); color: #fff; border-color: var(--emerald); }
+    .btn-emerald:hover { background: #047857; }
+    .btn-red { background: #fef2f2; color: var(--red); border-color: #fecaca; }
+
+    .auth-wrap { min-height: 82vh; display: grid; place-items: center; padding: 20px; }
+    .auth-card { width: min(400px, 100%); background: #fff; border-radius: 20px; padding: 28px; box-shadow: 0 18px 40px rgba(17,24,39,0.08); }
+    .input { width: 100%; height: 42px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(17,24,39,0.14); background: var(--tile); font-family: inherit; font-size: 14px; font-weight: 600; outline: none; }
+    .input:focus { border-color: var(--graphite); background: #fff; }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 22px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 18px; }
+    .card { background: #fff; border-radius: 18px; padding: 20px; box-shadow: 0 1px 3px rgba(17,24,39,0.04); margin-bottom: 18px; }
+    .kpi-lbl { font-size: 12px; font-weight: 700; color: var(--muted); }
+    .kpi-val { font-size: 28px; font-weight: 800; letter-spacing: -0.03em; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    h2 { margin: 0 0 14px; font-size: 16.5px; font-weight: 800; letter-spacing: -0.02em; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--tile); }
+    .pill { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 7px; font-size: 11.5px; font-weight: 800; }
+    .pill-green { background: var(--emerald-soft); color: var(--emerald); }
+    .pill-gray { background: #f1f5f9; color: var(--muted); }
+    .pill-red { background: #fef2f2; color: var(--red); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 7px; }
+    .cat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 8px; }
+    .cat-pill { display: flex; justify-content: space-between; align-items: center; padding: 8px 11px; border-radius: 10px; background: var(--tile); font-size: 12.5px; font-weight: 700; }
+    .cat-pill.empty { opacity: 0.55; background: #fef2f2; color: var(--red); }
+    .feed-form { display: grid; grid-template-columns: 180px 160px minmax(0,1fr) auto; gap: 8px; margin-bottom: 14px; }
+    @media (max-width: 960px) { .grid-4, .grid-2, .feed-form { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="/"><span class="mark">q</span> QaiArzan <span style="color:var(--emerald);">Admin</span></a>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <a class="btn" href="/" target="_blank">Открыть сайт ↗</a>
+        <button class="btn" id="refreshBtn" style="display:none;">Обновить</button>
+        <button class="btn btn-red" id="logoutBtn" style="display:none;">Выйти</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="auth-wrap" id="authBox">
+      <div class="auth-card">
+        <h2 style="font-size:20px;margin-bottom:6px;">Вход в панель управления</h2>
+        <p style="margin:0 0 16px;color:var(--muted);font-size:13.5px;">Введите секретный пароль (<code>INGEST_SECRET</code>) вашего QaiArzan.</p>
+        <input type="password" id="secretInput" class="input" placeholder="Секретный пароль..." />
+        <div id="authErr" style="color:var(--red);font-size:12.5px;font-weight:700;margin-top:8px;"></div>
+        <button class="btn btn-dark" id="loginBtn" style="width:100%;height:42px;margin-top:14px;justify-content:center;">Войти</button>
+      </div>
+    </div>
+
+    <div id="dashBox" style="display:none;padding-bottom:48px;">
+      <div class="grid-4" id="kpiGrid"></div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <div>
+            <h2 style="margin:0;">Партнёрские YML / XML фиды (Admitad, CityAds, магазины РК)</h2>
+            <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">Все активные фиды ниже автоматически импортируются сборщиком GitHub Actions (<code>--yml-all</code>) 2 раза в сутки.</div>
+          </div>
+        </div>
+        <div class="feed-form">
+          <input type="text" id="fName" class="input" placeholder="Название (напр. Admitad Ozon)" />
+          <select id="fStore" class="input"></select>
+          <input type="url" id="fUrl" class="input" placeholder="https://.../feed.xml (ссылка на YML-фид)" />
+          <button class="btn btn-emerald" id="addFeedBtn" style="height:42px;">+ Добавить фид</button>
+        </div>
+        <div style="overflow-x:auto;" id="feedsTableWrap"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;">
+          <h2>11 площадок Казахстана</h2>
+          <div style="overflow-x:auto;" id="storesWrap"></div>
+        </div>
+        <div class="card" style="margin-bottom:0;">
+          <h2>Интеграции и SEO</h2>
+          <div id="toolsWrap" style="display:flex;flex-direction:column;gap:12px;"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:18px;">
+        <h2>Покрытие 42 категорий каталога</h2>
+        <div class="cat-grid" id="catsGrid"></div>
+      </div>
+
+      <div class="card">
+        <h2>Журнал последних загрузок (ingest_logs)</h2>
+        <div style="overflow-x:auto;" id="logsWrap"></div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    let token = sessionStorage.getItem('qa_admin_token') || '';
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token, ...(opts.headers || {}) }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    async function loadDashboard() {
+      const data = await api('/api/admin/overview');
+      document.getElementById('authBox').style.display = 'none';
+      document.getElementById('dashBox').style.display = 'block';
+      document.getElementById('refreshBtn').style.display = 'inline-flex';
+      document.getElementById('logoutBtn').style.display = 'inline-flex';
+
+      const t = data.totals;
+      document.getElementById('kpiGrid').innerHTML = `
+        <div class="card" style="margin:0;"><div class="kpi-lbl">Товаров в базе D1</div><div class="kpi-val">${t.products.toLocaleString('ru-RU')}</div><div class="kpi-sub">Версия API ${esc(data.version)}</div></div>
+        <div class="card" style="margin:0;"><div class="kpi-lbl">Живых предложений РК</div><div class="kpi-val">${t.offers.toLocaleString('ru-RU')}</div><div class="kpi-sub">Обновлено: ${data.lastSync ? new Date(data.lastSync).toLocaleString('ru-RU') : '—'}</div></div>
+        <div class="card" style="margin:0;"><div class="kpi-lbl">Сравнений (2+ магазина)</div><div class="kpi-val" style="color:var(--emerald);">${t.multiStore.toLocaleString('ru-RU')}</div><div class="kpi-sub">Проблемных фото: ${t.badPhotos} · Коротких спеков: ${t.thinSpecs}</div></div>
+        <div class="card" style="margin:0;"><div class="kpi-lbl">Подписки / YML-фиды</div><div class="kpi-val">${t.alertsActive} / ${data.feeds.length}</div><div class="kpi-sub">Сработало алертов: ${t.alertsTriggered}</div></div>
+      `;
+
+      document.getElementById('fStore').innerHTML = data.stores.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+
+      document.getElementById('feedsTableWrap').innerHTML = data.feeds.length ? `
+        <table><thead><tr><th>Фид</th><th>Магазин</th><th>Статус</th><th>Товаров</th><th></th></tr></thead><tbody>
+          ${data.feeds.map((f) => `
+            <tr>
+              <td><strong>${esc(f.name)}</strong><div style="font-size:11.5px;color:var(--muted);word-break:break-all;">${esc(f.url.slice(0, 75))}</div></td>
+              <td>${esc(f.store_id)}</td>
+              <td><span class="pill ${f.enabled ? 'pill-green' : 'pill-gray'}">${f.enabled ? esc(f.last_status) : 'Выключен'}</span></td>
+              <td><strong>${f.total_imported || 0}</strong> / ${f.total_seen || 0}</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button class="btn" onclick="toggleFeed(${f.id}, ${f.enabled ? 0 : 1})">${f.enabled ? 'Пауза' : 'Вкл.'}</button>
+                <button class="btn btn-red" onclick="deleteFeed(${f.id})">Удалить</button>
+              </td>
+            </tr>`).join('')}
+        </tbody></table>` : '<div style="color:var(--muted);padding:10px 0;">Пока нет подключённых YML-фидов. Добавьте ссылку из Admitad / CityAds или от магазина РК выше.</div>';
+
+      document.getElementById('storesWrap').innerHTML = `
+        <table><thead><tr><th>Площадка</th><th>Цен в D1</th><th>Последний сбор</th></tr></thead><tbody>
+          ${data.stores.map((s) => `
+            <tr>
+              <td><span class="dot" style="background:${s.color};"></span><strong>${esc(s.name)}</strong></td>
+              <td><strong>${s.offersCount.toLocaleString('ru-RU')}</strong></td>
+              <td style="color:var(--muted);">${s.lastSync ? new Date(s.lastSync).toLocaleString('ru-RU') : 'Не подключён'}</td>
+            </tr>`).join('')}
+        </tbody></table>`;
+
+      document.getElementById('toolsWrap').innerHTML = `
+        <div style="padding:14px;background:var(--tile);border-radius:12px;">
+          <strong>Telegram-бот уведомлений</strong>
+          <div style="font-size:12.5px;color:var(--muted);margin:4px 0 10px;">Статус токена в Cloudflare: ${data.telegramConfigured ? '<span class="pill pill-green">Подключён</span>' : '<span class="pill pill-red">Не задан TELEGRAM_BOT_TOKEN</span>'}</div>
+          <button class="btn btn-dark" onclick="setupTelegram()">Активировать Webhook бота</button>
+          <div id="tgResult" style="font-size:12px;margin-top:8px;color:var(--emerald);font-weight:700;"></div>
+        </div>
+        <div style="padding:14px;background:var(--tile);border-radius:12px;">
+          <strong>SEO и индексация</strong>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+            <a class="btn" href="/sitemap.xml" target="_blank">Открыть sitemap.xml ↗</a>
+            <a class="btn" href="/robots.txt" target="_blank">Открыть robots.txt ↗</a>
+          </div>
+        </div>
+        <div style="padding:14px;background:var(--tile);border-radius:12px;font-size:12.5px;color:var(--muted);">
+          <strong>Полезные команды в PowerShell:</strong><br/>
+          <code>node harvester/dedup.js --dry-run</code> — проверить дубли<br/>
+          <code>node harvester/dedup.js --apply</code> — склеить дубли в D1<br/>
+          <code>node harvester/run.js --yml-all</code> — загрузить все YML-фиды
+        </div>`;
+
+      document.getElementById('catsGrid').innerHTML = data.categories.map((c) => `
+        <a class="cat-pill ${c.count === 0 ? 'empty' : ''}" href="/?cat=${esc(c.id)}" target="_blank" style="text-decoration:none;color:inherit;">
+          <span>${esc(c.name)}</span><span>${c.count}</span>
+        </a>`).join('');
+
+      document.getElementById('logsWrap').innerHTML = `
+        <table><thead><tr><th>Магазин</th><th>Тип</th><th>Принято</th><th>Новых</th><th>Цен обн.</th><th>Пропущ. (Delta)</th><th>Время</th><th>Дата</th></tr></thead><tbody>
+          ${data.recentLogs.map((l) => `
+            <tr>
+              <td><strong>${esc(l.store_id)}</strong></td><td>${esc(l.source_type)}</td>
+              <td>${l.received_count}</td><td>+${l.created_products}</td><td>${l.updated_offers}</td>
+              <td>${l.skipped_count}</td><td>${l.duration_ms} мс</td>
+              <td style="color:var(--muted);">${new Date(l.created_at).toLocaleString('ru-RU')}</td>
+            </tr>`).join('')}
+        </tbody></table>`;
+    }
+
+    window.toggleFeed = async (id, enabled) => { await api('/api/admin/feeds/' + id, { method: 'PATCH', body: JSON.stringify({ enabled: Boolean(enabled) }) }); loadDashboard(); };
+    window.deleteFeed = async (id) => { if (!confirm('Удалить этот YML-фид?')) return; await api('/api/admin/feeds/' + id, { method: 'DELETE' }); loadDashboard(); };
+    window.setupTelegram = async () => {
+      const box = document.getElementById('tgResult');
+      box.textContent = 'Настраиваем webhook...';
+      try {
+        const res = await api('/api/admin/telegram-setup', { method: 'POST' });
+        box.textContent = res.ok ? ('✅ Бот @' + (res.botUsername || 'bot') + ' активирован!') : '❌ Ошибка Telegram API';
+      } catch (e) { box.style.color = 'var(--red)'; box.textContent = '❌ ' + e.message; }
+    };
+
+    document.getElementById('addFeedBtn').onclick = async () => {
+      try {
+        await api('/api/admin/feeds', {
+          method: 'POST',
+          body: JSON.stringify({ name: document.getElementById('fName').value, storeId: document.getElementById('fStore').value, url: document.getElementById('fUrl').value })
+        });
+        document.getElementById('fName').value = '';
+        document.getElementById('fUrl').value = '';
+        loadDashboard();
+      } catch (e) { alert(e.message); }
+    };
+
+    async function doLogin() {
+      const val = document.getElementById('secretInput').value.trim();
+      if (!val) return;
+      token = val;
+      document.getElementById('authErr').textContent = '';
+      try {
+        await loadDashboard();
+        sessionStorage.setItem('qa_admin_token', token);
+      } catch (e) {
+        token = '';
+        document.getElementById('authErr').textContent = e.message;
+      }
+    }
+
+    document.getElementById('loginBtn').onclick = doLogin;
+    document.getElementById('secretInput').onkeydown = (e) => { if (e.key === 'Enter') doLogin(); };
+    document.getElementById('refreshBtn').onclick = loadDashboard;
+    document.getElementById('logoutBtn').onclick = () => { sessionStorage.removeItem('qa_admin_token'); location.reload(); };
+
+    if (token) loadDashboard().catch(() => { sessionStorage.removeItem('qa_admin_token'); token = ''; });
+  </script>
+</body>
+</html>

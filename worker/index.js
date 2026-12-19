@@ -1,17 +1,18 @@
 /**
- * QaiArzan 3.5 — Cloudflare Worker API
- * D1 + FTS5 + Delta-Only Bulk Ingest + Enrich API + Category Facets + Telegram Alerts + SSR SEO/OpenGraph
+ * QaiArzan 3.7 — Cloudflare Worker API
+ * D1 + FTS5 + Delta-Only Ingest + Batch Compare/Favs + Enrich + Dedup Merge + Admin Panel & YML Feeds + Telegram + SSR SEO
  */
 import { STORES, STORE_MAP, ALL_CATEGORIES, CAT_MAP } from '../shared/catalog-config.js';
 
 const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization'
 };
 
 const OLD_DEFAULT_IMG_PART = '187210n1.webp';
+const BAD_IMG_RX = /(sbonus|s-bonus|bonus|sticker|badge|cashback|no_photo|placeholder|sprite|installment|credit|halyk|freedom|jusan|logo|banner|\.svg(\?|$))/i;
 
 const CATEGORY_FACET_KEYS = {
   smartphones: ['Память', 'ОЗУ', 'Цвет', 'Стандарт связи'],
@@ -50,11 +51,7 @@ function jsonRes(data, status = 200, cacheSeconds = 0) {
 }
 
 function escAttr(s) {
-  return String(s ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 function fmtKzt(n) {
@@ -65,29 +62,31 @@ function checkAdminAuth(request, env) {
   const secret = env.INGEST_SECRET;
   if (!secret) return { ok: false, res: jsonRes({ error: 'Не задан INGEST_SECRET' }, 500) };
   if ((request.headers.get('Authorization') || '') !== `Bearer ${secret}`) {
-    return { ok: false, res: jsonRes({ error: 'Неверный токен авторизации' }, 401) };
+    return { ok: false, res: jsonRes({ error: 'Неверный пароль / токен авторизации' }, 401) };
   }
   return { ok: true };
 }
 
+function isMissingOrPlaceholderImg(imgUrl, categoryId) {
+  const s = String(imgUrl || '').trim();
+  if (!s || !s.startsWith('http')) return true;
+  if (BAD_IMG_RX.test(s)) return true;
+  if (categoryId !== 'smartphones' && s.includes(OLD_DEFAULT_IMG_PART)) return true;
+  return false;
+}
+
 // ============================================================================
-// TELEGRAM BOT: ОТПРАВКА УВЕДОМЛЕНИЙ И WEBHOOK (/start -> Chat ID)
+// TELEGRAM BOT
 // ============================================================================
 async function sendTelegramMessage(env, chatId, htmlText) {
   const token = env.TELEGRAM_BOT_TOKEN;
   const targetChat = String(chatId || env.TELEGRAM_ADMIN_CHAT_ID || '').trim();
   if (!token || !targetChat || !/^-?\d+$/.test(targetChat)) return { ok: false, reason: 'not_configured' };
-
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: targetChat,
-        text: htmlText,
-        parse_mode: 'HTML',
-        disable_web_page_preview: false
-      })
+      body: JSON.stringify({ chat_id: targetChat, text: htmlText, parse_mode: 'HTML', disable_web_page_preview: false })
     });
     const data = await res.json();
     return { ok: Boolean(data?.ok), data };
@@ -99,29 +98,16 @@ async function sendTelegramMessage(env, chatId, htmlText) {
 async function handleTelegramWebhook(request, env, origin) {
   let update;
   try { update = await request.json(); } catch { return jsonRes({ ok: true }); }
-
   const msg = update?.message;
   if (!msg || !msg.chat?.id) return jsonRes({ ok: true });
-
   const chatId = String(msg.chat.id);
-  const text = String(msg.text || '').trim();
   const firstName = escAttr(msg.from?.first_name || 'друг');
-
-  if (text.startsWith('/start') || text.startsWith('/id')) {
-    const reply =
-      `👋 Привет, <b>${firstName}</b>!\n\n` +
-      `Я бот <b>QaiArzan</b> — отслеживаю цены в магазинах Казахстана (Technodom, Sulpak, Белый Ветер, Alser).\n\n` +
-      `🆔 Твой Telegram ID: <code>${chatId}</code>\n` +
-      `<i>(Нажми на цифры выше, чтобы скопировать)</i>\n\n` +
-      `Вставь этот ID в карточке любого товара на сайте <a href="${origin}">${origin}</a> — и я сразу пришлю сообщение, когда цена упадёт!`;
-    await sendTelegramMessage(env, chatId, reply);
-  } else {
-    await sendTelegramMessage(
-      env,
-      chatId,
-      `🆔 Твой Telegram ID для сайта QaiArzan: <code>${chatId}</code>\nОткрыть каталог: ${origin}`
-    );
-  }
+  const reply =
+    `👋 Привет, <b>${firstName}</b>!\n\n` +
+    `🆔 Твой Telegram ID для QaiArzan: <code>${chatId}</code>\n` +
+    `<i>(Нажми на цифры, чтобы скопировать)</i>\n\n` +
+    `Вставь этот ID в карточке любого товара на <a href="${origin}">${origin}</a> — и я сразу пришлю сообщение, когда цена упадёт!`;
+  await sendTelegramMessage(env, chatId, reply);
   return jsonRes({ ok: true });
 }
 
@@ -130,7 +116,6 @@ async function handleTelegramSetup(request, env, origin) {
   if (!auth.ok) return auth.res;
   const token = env.TELEGRAM_BOT_TOKEN;
   if (!token) return jsonRes({ error: 'Сначала задай секрет: npx wrangler secret put TELEGRAM_BOT_TOKEN' }, 400);
-
   const webhookUrl = `${origin}/api/telegram/webhook`;
   const [whRes, meRes] = await Promise.all([
     fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
@@ -140,17 +125,11 @@ async function handleTelegramSetup(request, env, origin) {
     }).then((r) => r.json()),
     fetch(`https://api.telegram.org/bot${token}/getMe`).then((r) => r.json())
   ]);
-
-  return jsonRes({
-    ok: Boolean(whRes?.ok),
-    botUsername: meRes?.result?.username || null,
-    webhookUrl,
-    telegramResponse: whRes
-  });
+  return jsonRes({ ok: Boolean(whRes?.ok), botUsername: meRes?.result?.username || null, webhookUrl, telegramResponse: whRes });
 }
 
 // ============================================================================
-// ПОИСК (RU / KZ / EN + РАСКЛАДКА + СЛЕНГ + FTS5)
+// ПОИСК (FTS5)
 // ============================================================================
 const EN_TO_RU = {
   q:'й',w:'ц',e:'у',r:'к',t:'е',y:'н',u:'г',i:'ш',o:'щ',p:'з','[':'х',']':'ъ',
@@ -178,15 +157,11 @@ const SYNONYMS = {
 
 const KEEP_LATIN = /^(rtx|gtx|rx|ips|oled|qled|qhd|uhd|fhd|hz|gb|tb|mb|pro|max|ultra|mini|air|plus|lite|se|fe|m1|m2|m3|m4|ps5|xbox|ddr4|ddr5|ssd|hdd|nvme|sata|amd|intel|ryzen|core|asus|aoc|msi|lg|hp|dell|acer|apple|iphone|ipad|macbook|airpods|samsung|galaxy|xiaomi|redmi|poco|huawei|honor|realme|oppo|vivo|tecno|infinix|lenovo|logitech|razer|hyperx|steelseries|dyson|bosch|philips|sony|jbl|canon|epson|gigabyte|palit|sapphire|kingston|wd|seagate|deepcool|corsair|baseus|ugreen|anker|roborock|dreame|delonghi|tefal|gorenje|haier|atlant|tp-link|keenetic|wifi|anc|usb|hdmi|gan|dpi|rgb|led|4k|5g|\d+[a-z]+|[a-z]+\d+)$/i;
 
-function fixLayout(word) {
-  return word.split('').map((c) => EN_TO_RU[c] || c).join('');
-}
+function fixLayout(word) { return word.split('').map((c) => EN_TO_RU[c] || c).join(''); }
 
 function parseSearchQuery(raw) {
   let q = String(raw || '').trim().toLowerCase();
-  let minPrice = null;
-  let maxPrice = null;
-
+  let minPrice = null, maxPrice = null;
   const maxM = q.match(/(?:до|меньше|<)\s*(\d[\d\s]{2,})/);
   if (maxM) { maxPrice = parseInt(maxM[1].replace(/\s+/g, ''), 10); q = q.replace(maxM[0], ' '); }
   const minM = q.match(/(?:от|больше|>)\s*(\d[\d\s]{2,})/);
@@ -198,7 +173,6 @@ function parseSearchQuery(raw) {
 
   const rawTokens = q.split(/[\s,;/\\|()\[\]"'«»]+/).filter((t) => t.length >= 1);
   const tokens = [];
-
   for (const rawTok of rawTokens) {
     let tok = rawTok.replace(/[^\p{L}\p{N}.+-]/gu, '');
     if (!tok) continue;
@@ -215,14 +189,11 @@ function parseSearchQuery(raw) {
 
 function buildFtsMatchString(tokens) {
   if (!tokens.length) return '';
-  return tokens
-    .map((t) => {
-      const clean = t.replace(/["*^:(){}\[\]\\-]/g, '').trim();
-      if (!clean) return '';
-      return clean.length >= 2 ? `"${clean}"*` : `"${clean}"`;
-    })
-    .filter(Boolean)
-    .join(' AND ');
+  return tokens.map((t) => {
+    const clean = t.replace(/["*^:(){}\[\]\\-]/g, '').trim();
+    if (!clean) return '';
+    return clean.length >= 2 ? `"${clean}"*` : `"${clean}"`;
+  }).filter(Boolean).join(' AND ');
 }
 
 function mapProductRow(row) {
@@ -237,26 +208,247 @@ function mapProductRow(row) {
   };
 }
 
-const BAD_IMG_RX = /(sbonus|s-bonus|bonus|sticker|badge|cashback|no_photo|placeholder|sprite|installment|credit|halyk|freedom|jusan|logo|banner|\.svg(\?|$))/i;
+// ============================================================================
+// ADMIN: ОБЗОР, YML-ФИДЫ, КАТАЛОГ-ИНДЕКС И СКЛЕЙКА ДУБЛЕЙ (MERGE)
+// ============================================================================
+async function handleAdminOverview(request, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
 
-function isMissingOrPlaceholderImg(imgUrl, categoryId) {
-  const s = String(imgUrl || '').trim();
-  if (!s || !s.startsWith('http')) return true;
-  if (BAD_IMG_RX.test(s)) return true;
-  if (categoryId !== 'smartphones' && s.includes(OLD_DEFAULT_IMG_PART)) return true;
-  return false;
+  const badPhotoSql = "(img_url = '' OR (category_id != 'smartphones' AND img_url LIKE '%187210n1.webp%') OR lower(img_url) LIKE '%sbonus%' OR lower(img_url) LIKE '%bonus%')";
+
+  const [totalsRow, catRes, storeRes, logsRes, feedsRes, alertsRow, lastSyncRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS total_products,
+         SUM(CASE WHEN offers_count >= 2 THEN 1 ELSE 0 END) AS multi_store,
+         SUM(CASE WHEN ${badPhotoSql} THEN 1 ELSE 0 END) AS bad_photos,
+         SUM(CASE WHEN specs_json = '{}' OR length(specs_json) < 40 THEN 1 ELSE 0 END) AS thin_specs
+       FROM master_products`
+    ).first(),
+    env.DB.prepare('SELECT category_id, COUNT(*) AS cnt FROM master_products GROUP BY category_id').all(),
+    env.DB.prepare('SELECT store_id, COUNT(*) AS cnt, MAX(updated_at) AS last_upd FROM store_offers WHERE is_stale = 0 GROUP BY store_id').all(),
+    env.DB.prepare('SELECT * FROM ingest_logs ORDER BY id DESC LIMIT 25').all(),
+    env.DB.prepare('SELECT * FROM yml_feeds ORDER BY id DESC').all(),
+    env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'triggered' THEN 1 ELSE 0 END) AS triggered FROM price_alerts").first(),
+    env.DB.prepare("SELECT value FROM system_state WHERE key = 'last_ingest_at'").first()
+  ]);
+
+  const catCounts = Object.fromEntries((catRes.results || []).map((r) => [r.category_id, r.cnt]));
+  const storeCounts = Object.fromEntries((storeRes.results || []).map((r) => [r.store_id, r]));
+
+  const totalOffers = Object.values(storeCounts).reduce((s, r) => s + (r.cnt || 0), 0);
+
+  return jsonRes({
+    version: '3.7.0',
+    lastSync: lastSyncRow ? lastSyncRow.value : null,
+    telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+    totals: {
+      products: totalsRow?.total_products || 0,
+      offers: totalOffers,
+      multiStore: totalsRow?.multi_store || 0,
+      badPhotos: totalsRow?.bad_photos || 0,
+      thinSpecs: totalsRow?.thin_specs || 0,
+      alertsTotal: alertsRow?.total || 0,
+      alertsActive: alertsRow?.active || 0,
+      alertsTriggered: alertsRow?.triggered || 0
+    },
+    categories: ALL_CATEGORIES.map((c) => ({ id: c.id, name: c.name, count: catCounts[c.id] || 0 })),
+    stores: STORES.map((s) => ({
+      id: s.id, name: s.name, color: s.color, mode: s.mode,
+      offersCount: storeCounts[s.id]?.cnt || 0,
+      lastSync: storeCounts[s.id]?.last_upd || null
+    })),
+    feeds: feedsRes.results || [],
+    recentLogs: logsRes.results || []
+  });
 }
 
-async function handleGetProductsBatch(url, env) {
-  const rawIds = String(url.searchParams.get('ids') || '').trim();
-  const ids = [...new Set(rawIds.split(',').map((x) => parseInt(x, 10)).filter((n) => n > 0))].slice(0, 50);
-  if (!ids.length) return jsonRes({ items: [] });
+async function handleAdminFeeds(request, url, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
 
-  const ph = ids.map(() => '?').join(',');
-  const res = await env.DB.prepare(`SELECT * FROM master_products WHERE id IN (${ph})`).bind(...ids).all();
-  const byId = new Map((res.results || []).map((r) => [r.id, mapProductRow(r)]));
-  const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
-  return jsonRes({ items: ordered }, 200, 10);
+  if (request.method === 'GET') {
+    const enabledOnly = url.searchParams.get('enabled') === '1';
+    const res = await env.DB.prepare(
+      enabledOnly ? 'SELECT * FROM yml_feeds WHERE enabled = 1 ORDER BY id ASC' : 'SELECT * FROM yml_feeds ORDER BY id DESC'
+    ).all();
+    return jsonRes({ feeds: res.results || [] });
+  }
+
+  if (request.method === 'POST') {
+    let b;
+    try { b = await request.json(); } catch { return jsonRes({ error: 'Некорректный JSON' }, 400); }
+    const name = String(b.name || '').trim().slice(0, 80);
+    const storeId = String(b.storeId || '').trim();
+    const feedUrl = String(b.url || '').trim();
+    if (!name || !STORE_MAP[storeId] || !feedUrl.startsWith('http')) {
+      return jsonRes({ error: 'Укажите название, магазин из списка и корректную http/https ссылку на YML-фид' }, 400);
+    }
+    await env.DB.prepare(
+      `INSERT INTO yml_feeds (name, store_id, url, format, enabled, last_status)
+       VALUES (?, ?, ?, 'yml', 1, 'Ожидает запуска')
+       ON CONFLICT(url) DO UPDATE SET name = excluded.name, store_id = excluded.store_id, enabled = 1`
+    ).bind(name, storeId, feedUrl.slice(0, 600)).run();
+    const row = await env.DB.prepare('SELECT * FROM yml_feeds WHERE url = ?').bind(feedUrl.slice(0, 600)).first();
+    return jsonRes({ ok: true, feed: row });
+  }
+
+  const feedIdMatch = url.pathname.match(/^\/api\/admin\/feeds\/(\d+)$/);
+  if (feedIdMatch) {
+    const id = parseInt(feedIdMatch[1], 10);
+    if (request.method === 'DELETE') {
+      await env.DB.prepare('DELETE FROM yml_feeds WHERE id = ?').bind(id).run();
+      return jsonRes({ ok: true });
+    }
+    if (request.method === 'PATCH') {
+      let b;
+      try { b = await request.json(); } catch { return jsonRes({ error: 'Некорректный JSON' }, 400); }
+      const sets = [];
+      const binds = [];
+      if (typeof b.enabled === 'boolean' || b.enabled === 0 || b.enabled === 1) {
+        sets.push('enabled = ?'); binds.push(b.enabled ? 1 : 0);
+      }
+      if (typeof b.lastStatus === 'string') {
+        sets.push('last_status = ?'); binds.push(b.lastStatus.slice(0, 120));
+      }
+      if (typeof b.totalSeen === 'number') {
+        sets.push('total_seen = ?'); binds.push(Math.max(0, Math.round(b.totalSeen)));
+      }
+      if (typeof b.totalImported === 'number') {
+        sets.push('total_imported = ?'); binds.push(Math.max(0, Math.round(b.totalImported)));
+      }
+      if (b.touchRun) {
+        sets.push('last_run_at = ?'); binds.push(new Date().toISOString());
+      }
+      if (sets.length > 0) {
+        binds.push(id);
+        await env.DB.prepare(`UPDATE yml_feeds SET ${sets.join(', ')} WHERE id = ?`).bind(...binds).run();
+      }
+      return jsonRes({ ok: true });
+    }
+  }
+  return jsonRes({ error: 'Маршрут не найден' }, 404);
+}
+
+async function handleAdminCatalogIndex(request, url, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
+
+  const limit = Math.min(1000, Math.max(10, parseInt(url.searchParams.get('limit') || '500', 10)));
+  const offset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10));
+
+  const [cntRow, listRes] = await Promise.all([
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM master_products').first(),
+    env.DB.prepare(
+      `SELECT p.id, p.title, p.brand, p.category_id, p.mpn, p.gtin_ean, p.min_price, p.offers_count, p.img_url, length(p.specs_json) AS specs_len,
+         (SELECT GROUP_CONCAT(o.store_id, ',') FROM store_offers o WHERE o.product_id = p.id AND o.is_stale = 0) AS store_ids
+       FROM master_products p
+       ORDER BY p.id ASC
+       LIMIT ? OFFSET ?`
+    ).bind(limit, offset).all()
+  ]);
+
+  return jsonRes({
+    total: cntRow ? cntRow.cnt : 0,
+    items: (listRes.results || []).map((r) => ({
+      id: r.id, title: r.title, brand: r.brand, categoryId: r.category_id,
+      mpn: r.mpn, gtinEan: r.gtin_ean, minPrice: r.min_price, offersCount: r.offers_count,
+      hasGoodImg: !isMissingOrPlaceholderImg(r.img_url, r.category_id),
+      specsLen: r.specs_len || 0,
+      stores: String(r.store_ids || '').split(',').filter(Boolean)
+    }))
+  });
+}
+
+async function handleAdminMerge(request, env) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
+
+  let body;
+  try { body = await request.json(); } catch { return jsonRes({ error: 'Некорректный JSON' }, 400); }
+  const pairs = Array.isArray(body.pairs) ? body.pairs.slice(0, 25) : [];
+  if (!pairs.length) return jsonRes({ ok: true, merged: 0, skipped: 0 });
+
+  const nowIso = new Date().toISOString();
+  let merged = 0, skipped = 0;
+
+  for (const pair of pairs) {
+    const keepId = parseInt(pair.keepId, 10);
+    const dropId = parseInt(pair.dropId, 10);
+    if (!keepId || !dropId || keepId === dropId) { skipped++; continue; }
+
+    const [keepProd, dropProd, keepOffersRes, dropOffersRes] = await Promise.all([
+      env.DB.prepare('SELECT id, category_id, img_url, specs_json, popularity FROM master_products WHERE id = ?').bind(keepId).first(),
+      env.DB.prepare('SELECT id, category_id, img_url, specs_json, popularity FROM master_products WHERE id = ?').bind(dropId).first(),
+      env.DB.prepare('SELECT id, store_id, price, in_stock FROM store_offers WHERE product_id = ?').bind(keepId).all(),
+      env.DB.prepare('SELECT id, store_id, price, in_stock FROM store_offers WHERE product_id = ?').bind(dropId).all()
+    ]);
+
+    if (!keepProd || !dropProd || keepProd.category_id !== dropProd.category_id) { skipped++; continue; }
+
+    const keepByStore = new Map((keepOffersRes.results || []).map((o) => [o.store_id, o]));
+    const stmts = [];
+
+    for (const dOff of (dropOffersRes.results || [])) {
+      const kOff = keepByStore.get(dOff.store_id);
+      if (!kOff) {
+        stmts.push(env.DB.prepare('UPDATE store_offers SET product_id = ? WHERE id = ?').bind(keepId, dOff.id));
+        keepByStore.set(dOff.store_id, dOff);
+      } else if (dOff.in_stock >= kOff.in_stock && dOff.price < kOff.price) {
+        stmts.push(
+          env.DB.prepare('DELETE FROM store_offers WHERE id = ?').bind(kOff.id),
+          env.DB.prepare('UPDATE store_offers SET product_id = ? WHERE id = ?').bind(keepId, dOff.id)
+        );
+      }
+    }
+
+    // Переносим активные подписки
+    stmts.push(env.DB.prepare('UPDATE price_alerts SET product_id = ? WHERE product_id = ?').bind(keepId, dropId));
+
+    // Дополняем фото и характеристики у основной карточки, если у дубля они лучше
+    const fixImg = isMissingOrPlaceholderImg(keepProd.img_url, keepProd.category_id) && !isMissingOrPlaceholderImg(dropProd.img_url, dropProd.category_id);
+    let kSpecs = {}, dSpecs = {};
+    try { kSpecs = JSON.parse(keepProd.specs_json || '{}'); } catch {}
+    try { dSpecs = JSON.parse(dropProd.specs_json || '{}'); } catch {}
+    const mergedSpecs = { ...dSpecs, ...kSpecs };
+    const fixSpecs = Object.keys(mergedSpecs).length > Object.keys(kSpecs).length;
+
+    if (fixImg || fixSpecs) {
+      const newImg = fixImg ? dropProd.img_url : keepProd.img_url;
+      const newSpecsJson = JSON.stringify(mergedSpecs);
+      const newSpecsText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
+      stmts.push(
+        env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?')
+          .bind(newImg, newSpecsJson, newSpecsText, keepId)
+      );
+    }
+
+    // Удаляем дубль (оставшиеся дублирующие offers и price_history удалятся по CASCADE)
+    stmts.push(env.DB.prepare('DELETE FROM master_products WHERE id = ?').bind(dropId));
+    await env.DB.batch(stmts);
+
+    // Пересчитываем агрегаты основной карточки
+    const agg = await env.DB.prepare(
+      `SELECT MIN(CASE WHEN in_stock = 1 THEN price END) AS min_s, MIN(price) AS min_a,
+              MAX(price) AS max_p, CAST(AVG(price) AS INTEGER) AS avg_p,
+              COUNT(*) AS cnt, MAX(in_stock) AS any_s
+       FROM store_offers WHERE product_id = ? AND is_stale = 0`
+    ).bind(keepId).first();
+
+    if (agg && agg.cnt > 0) {
+      const minP = agg.min_s || agg.min_a || 0;
+      const maxP = agg.max_p || minP;
+      const avgP = agg.avg_p || minP;
+      const dropPct = avgP > minP ? Math.min(60, Math.round(((avgP - minP) / avgP) * 100)) : 0;
+      const pop = Math.max(keepProd.popularity || 0, dropProd.popularity || 0) + 50;
+      await env.DB.prepare(
+        `UPDATE master_products SET min_price = ?, max_price = ?, avg_price = ?, offers_count = ?, in_stock = ?, price_drop_pct = ?, popularity = ?, updated_at = ? WHERE id = ?`
+      ).bind(minP, maxP, avgP, agg.cnt, agg.any_s || 0, dropPct, pop, nowIso, keepId).run();
+    }
+    merged++;
+  }
+
+  return jsonRes({ ok: true, merged, skipped });
 }
 
 // ============================================================================
@@ -364,7 +556,7 @@ async function handleAdminEnrich(request, env) {
 }
 
 // ============================================================================
-// DELTA-ONLY BULK INGEST API v3.5 (+ Авто-уведомления в Telegram при падении цены)
+// DELTA-ONLY BULK INGEST API v3.7
 // ============================================================================
 async function handleBulkIngest(request, env, ctx, origin) {
   const auth = checkAdminAuth(request, env);
@@ -399,8 +591,7 @@ async function handleBulkIngest(request, env, ctx, origin) {
     const url = String(raw.url || '').trim();
 
     if (!title || !matchKey || !CAT_MAP[catId] || price < 300 || price > 25000000 || !url) {
-      skipped++;
-      continue;
+      skipped++; continue;
     }
 
     const prev = validMap.get(matchKey);
@@ -420,8 +611,7 @@ async function handleBulkIngest(request, env, ctx, origin) {
         categoryId: catId,
         catName: CAT_MAP[catId],
         imgUrl: cleanImg,
-        specsObj,
-        specsText,
+        specsObj, specsText,
         externalId: String(raw.externalId || matchKey).slice(0, 80),
         price,
         oldPrice: raw.oldPrice && Number(raw.oldPrice) > price ? Math.round(Number(raw.oldPrice)) : null,
@@ -434,17 +624,13 @@ async function handleBulkIngest(request, env, ctx, origin) {
   }
 
   const batchItems = Array.from(validMap.values());
-  if (batchItems.length === 0) {
-    return jsonRes({ ok: true, received: items.length, created: 0, updatedOffers: 0, enriched: 0, skipped });
-  }
+  if (batchItems.length === 0) return jsonRes({ ok: true, received: items.length, created: 0, updatedOffers: 0, enriched: 0, skipped });
 
   const matchKeys = batchItems.map((x) => x.matchKey);
   const eans = batchItems.map((x) => x.gtinEan).filter(Boolean);
   const mpns = batchItems.map((x) => x.mpn).filter(Boolean);
 
-  const existingByKey = new Map();
-  const existingByEan = new Map();
-  const existingByMpn = new Map();
+  const existingByKey = new Map(), existingByEan = new Map(), existingByMpn = new Map();
 
   const mkRes = await env.DB.prepare(
     `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE match_key IN (${matchKeys.map(() => '?').join(',')})`
@@ -454,14 +640,12 @@ async function handleBulkIngest(request, env, ctx, origin) {
     if (r.gtin_ean) existingByEan.set(r.gtin_ean, r);
     if (r.mpn) existingByMpn.set(r.mpn, r);
   }
-
   if (eans.length > 0) {
     const eRes = await env.DB.prepare(
       `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE gtin_ean IN (${eans.map(() => '?').join(',')})`
     ).bind(...eans).all();
     for (const r of (eRes.results || [])) if (r.gtin_ean) existingByEan.set(r.gtin_ean, r);
   }
-
   if (mpns.length > 0) {
     const mRes = await env.DB.prepare(
       `SELECT id, match_key, gtin_ean, mpn, category_id, img_url, specs_json FROM master_products WHERE mpn IN (${mpns.map(() => '?').join(',')})`
@@ -469,27 +653,18 @@ async function handleBulkIngest(request, env, ctx, origin) {
     for (const r of (mRes.results || [])) if (r.mpn) existingByMpn.set(r.mpn, r);
   }
 
-  const toInsert = [];
-  const enrichStmts = [];
-  const resolvedProductIds = new Map();
-  const existingPids = [];
+  const toInsert = [], enrichStmts = [], resolvedProductIds = new Map(), existingPids = [];
 
   for (const it of batchItems) {
-    const found =
-      (it.gtinEan && existingByEan.get(it.gtinEan)) ||
-      (it.mpn && existingByMpn.get(it.mpn)) ||
-      existingByKey.get(it.matchKey);
-
+    const found = (it.gtinEan && existingByEan.get(it.gtinEan)) || (it.mpn && existingByMpn.get(it.mpn)) || existingByKey.get(it.matchKey);
     if (found) {
       resolvedProductIds.set(it.matchKey, found.id);
       existingPids.push(found.id);
-
       const needImgFix = Boolean(it.imgUrl) && isMissingOrPlaceholderImg(found.img_url, found.category_id);
       let oldSpecs = {};
       try { oldSpecs = JSON.parse(found.specs_json || '{}'); } catch {}
-      const oldKeysCount = Object.keys(oldSpecs).length;
       const mergedSpecs = { ...it.specsObj, ...oldSpecs };
-      const needSpecsEnrich = Object.keys(mergedSpecs).length > oldKeysCount;
+      const needSpecsEnrich = Object.keys(mergedSpecs).length > Object.keys(oldSpecs).length;
 
       if (needImgFix && needSpecsEnrich) {
         const mergedText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
@@ -542,25 +717,15 @@ async function handleBulkIngest(request, env, ctx, origin) {
     }
   }
 
-  const offerStmts = [];
-  const needAggRecalcPids = new Set();
-  const newHistoryStmts = [];
+  const offerStmts = [], needAggRecalcPids = new Set(), newHistoryStmts = [];
   let unchangedSkipped = 0;
 
   for (const it of batchItems) {
     const pid = resolvedProductIds.get(it.matchKey);
     if (!pid) continue;
-
     const prevOff = existingOfferByPid.get(pid);
-    if (
-      prevOff &&
-      prevOff.price === it.price &&
-      prevOff.in_stock === it.inStock &&
-      prevOff.is_stale === 0 &&
-      prevOff.updated_at >= refreshThresholdIso
-    ) {
-      unchangedSkipped++;
-      continue;
+    if (prevOff && prevOff.price === it.price && prevOff.in_stock === it.inStock && prevOff.is_stale === 0 && prevOff.updated_at >= refreshThresholdIso) {
+      unchangedSkipped++; continue;
     }
 
     offerStmts.push(
@@ -569,15 +734,9 @@ async function handleBulkIngest(request, env, ctx, origin) {
          (product_id, store_id, external_id, store_name, price, old_price, in_stock, delivery, url, source_type, is_stale, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
          ON CONFLICT(product_id, store_id) DO UPDATE SET
-           external_id = excluded.external_id,
-           price = excluded.price,
-           old_price = excluded.old_price,
-           in_stock = excluded.in_stock,
-           delivery = excluded.delivery,
-           url = excluded.url,
-           source_type = excluded.source_type,
-           is_stale = 0,
-           updated_at = excluded.updated_at`
+           external_id = excluded.external_id, price = excluded.price, old_price = excluded.old_price,
+           in_stock = excluded.in_stock, delivery = excluded.delivery, url = excluded.url,
+           source_type = excluded.source_type, is_stale = 0, updated_at = excluded.updated_at`
       ).bind(pid, storeId, it.externalId, storeInfo.name, it.price, it.oldPrice, it.inStock, it.delivery, it.url, sourceType, nowIso)
     );
 
@@ -598,15 +757,9 @@ async function handleBulkIngest(request, env, ctx, origin) {
   if (pidList.length > 0) {
     const [aggRes, alertsRes] = await Promise.all([
       env.DB.prepare(
-        `SELECT product_id,
-           MIN(CASE WHEN in_stock = 1 THEN price END) AS min_stock_price,
-           MIN(price) AS min_any_price,
-           MAX(price) AS max_price,
-           CAST(AVG(price) AS INTEGER) AS avg_price,
-           COUNT(*) AS cnt,
-           MAX(in_stock) AS any_stock
-         FROM store_offers WHERE product_id IN (${pidList.map(() => '?').join(',')}) AND is_stale = 0
-         GROUP BY product_id`
+        `SELECT product_id, MIN(CASE WHEN in_stock = 1 THEN price END) AS min_stock_price, MIN(price) AS min_any_price,
+           MAX(price) AS max_price, CAST(AVG(price) AS INTEGER) AS avg_price, COUNT(*) AS cnt, MAX(in_stock) AS any_stock
+         FROM store_offers WHERE product_id IN (${pidList.map(() => '?').join(',')}) AND is_stale = 0 GROUP BY product_id`
       ).bind(...pidList).all(),
       env.DB.prepare(
         `SELECT a.id, a.product_id, a.target_price, a.contact, p.title, p.slug
@@ -621,9 +774,7 @@ async function handleBulkIngest(request, env, ctx, origin) {
       activeAlertsByPid.get(al.product_id).push(al);
     }
 
-    const updateStmts = [];
-    const tgNotifications = [];
-
+    const updateStmts = [], tgNotifications = [];
     for (const row of (aggRes.results || [])) {
       const minP = row.min_stock_price || row.min_any_price || 0;
       const maxP = row.max_price || minP;
@@ -631,38 +782,22 @@ async function handleBulkIngest(request, env, ctx, origin) {
       const dropPct = avgP > minP ? Math.min(60, Math.round(((avgP - minP) / avgP) * 100)) : 0;
 
       updateStmts.push(
+        env.DB.prepare(`UPDATE master_products SET min_price = ?, max_price = ?, avg_price = ?, offers_count = ?, in_stock = ?, price_drop_pct = ?, updated_at = ? WHERE id = ?`)
+          .bind(minP, maxP, avgP, row.cnt, row.any_stock || 0, dropPct, nowIso, row.product_id),
         env.DB.prepare(
-          `UPDATE master_products
-           SET min_price = ?, max_price = ?, avg_price = ?, offers_count = ?, in_stock = ?, price_drop_pct = ?, updated_at = ?
-           WHERE id = ?`
-        ).bind(minP, maxP, avgP, row.cnt, row.any_stock || 0, dropPct, nowIso, row.product_id),
-        env.DB.prepare(
-          `INSERT INTO price_history (product_id, day_date, min_price, avg_price, offers_count)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(product_id, day_date) DO UPDATE SET
-             min_price = MIN(price_history.min_price, excluded.min_price),
-             avg_price = excluded.avg_price,
-             offers_count = excluded.offers_count`
+          `INSERT INTO price_history (product_id, day_date, min_price, avg_price, offers_count) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(product_id, day_date) DO UPDATE SET min_price = MIN(price_history.min_price, excluded.min_price), avg_price = excluded.avg_price, offers_count = excluded.offers_count`
         ).bind(row.product_id, dayDate, minP, avgP, row.cnt)
       );
 
-      const pAlerts = activeAlertsByPid.get(row.product_id) || [];
-      for (const al of pAlerts) {
+      for (const al of (activeAlertsByPid.get(row.product_id) || [])) {
         const hit = minP > 0 && minP <= al.target_price;
-        updateStmts.push(
-          env.DB.prepare(
-            `UPDATE price_alerts SET current_price = ?, status = ?, triggered_at = ? WHERE id = ?`
-          ).bind(minP, hit ? 'triggered' : 'active', hit ? nowIso : null, al.id)
-        );
+        updateStmts.push(env.DB.prepare(`UPDATE price_alerts SET current_price = ?, status = ?, triggered_at = ? WHERE id = ?`).bind(minP, hit ? 'triggered' : 'active', hit ? nowIso : null, al.id));
         if (hit && env.TELEGRAM_BOT_TOKEN) {
           const prodLink = `${origin}/?p=${encodeURIComponent(al.slug)}`;
           tgNotifications.push({
             chatId: al.contact,
-            text:
-              `🔔 <b>Цена упала! QaiArzan</b>\n\n` +
-              `📦 <b>${escAttr(al.title)}</b>\n` +
-              `💸 Новая цена: <b>${fmtKzt(minP)}</b> (ваша цель: ${fmtKzt(al.target_price)})\n\n` +
-              `👉 <a href="${prodLink}">Открыть сравнение цен</a>`
+            text: `🔔 <b>Цена упала! QaiArzan</b>\n\n📦 <b>${escAttr(al.title)}</b>\n💸 Новая цена: <b>${fmtKzt(minP)}</b> (цель: ${fmtKzt(al.target_price)})\n👉 <a href="${prodLink}">Открыть сравнение цен</a>`
           });
         }
       }
@@ -677,10 +812,8 @@ async function handleBulkIngest(request, env, ctx, origin) {
   const durationMs = Date.now() - startedAt;
   if (offerStmts.length > 0 || toInsert.length > 0 || enrichStmts.length > 0) {
     await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO ingest_logs (store_id, source_type, received_count, created_products, updated_offers, skipped_count, duration_ms, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)`
-      ).bind(storeId, sourceType, items.length, toInsert.length, offerStmts.length, skipped + unchangedSkipped, durationMs, nowIso),
+      env.DB.prepare(`INSERT INTO ingest_logs (store_id, source_type, received_count, created_products, updated_offers, skipped_count, duration_ms, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)`)
+        .bind(storeId, sourceType, items.length, toInsert.length, offerStmts.length, skipped + unchangedSkipped, durationMs, nowIso),
       env.DB.prepare(`INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('last_ingest_at', ?, ?)`).bind(nowIso, nowIso)
     ]);
   }
@@ -692,8 +825,17 @@ async function handleBulkIngest(request, env, ctx, origin) {
 }
 
 // ============================================================================
-// ПОИСК И КАТАЛОГ + УМНЫЕ КАТЕГОРИЙНЫЕ ФИЛЬТРЫ
+// ПУБЛИЧНОЕ API КАТАЛОГА, BATCH, ДЕТАЛЕЙ И SSR SEO
 // ============================================================================
+async function handleGetProductsBatch(url, env) {
+  const rawIds = String(url.searchParams.get('ids') || '').trim();
+  const ids = [...new Set(rawIds.split(',').map((x) => parseInt(x, 10)).filter((n) => n > 0))].slice(0, 50);
+  if (!ids.length) return jsonRes({ items: [] });
+  const res = await env.DB.prepare(`SELECT * FROM master_products WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+  const byId = new Map((res.results || []).map((r) => [r.id, mapProductRow(r)]));
+  return jsonRes({ items: ids.map((id) => byId.get(id)).filter(Boolean) }, 200, 10);
+}
+
 async function handleGetProducts(url, env) {
   const qRaw = (url.searchParams.get('q') || '').trim();
   const cat = (url.searchParams.get('cat') || 'all').trim();
@@ -714,14 +856,11 @@ async function handleGetProducts(url, env) {
   const effMax = !isNaN(maxPriceParam) ? maxPriceParam : parsed.maxPrice;
   const ftsQuery = buildFtsMatchString(parsed.tokens);
 
-  const where = [];
-  const binds = [];
+  const where = [], binds = [];
   let fromClause = 'FROM master_products p';
-
   if (ftsQuery) {
     fromClause = 'FROM products_fts f JOIN master_products p ON p.id = f.rowid';
-    where.push('products_fts MATCH ?');
-    binds.push(ftsQuery);
+    where.push('products_fts MATCH ?'); binds.push(ftsQuery);
   }
   if (cat && cat !== 'all' && CAT_MAP[cat]) { where.push('p.category_id = ?'); binds.push(cat); }
   if (inStockOnly) where.push('p.in_stock = 1');
@@ -732,10 +871,7 @@ async function handleGetProducts(url, env) {
 
   if (brandsParam) {
     const bList = brandsParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 15);
-    if (bList.length) {
-      where.push(`p.brand IN (${bList.map(() => '?').join(',')})`);
-      binds.push(...bList);
-    }
+    if (bList.length) { where.push(`p.brand IN (${bList.map(() => '?').join(',')})`); binds.push(...bList); }
   }
   if (storesParam) {
     const sList = storesParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 11);
@@ -749,8 +885,7 @@ async function handleGetProducts(url, env) {
     for (const sp of specParams.slice(0, 24)) {
       const idx = sp.indexOf('::');
       if (idx <= 0) continue;
-      const k = sp.slice(0, idx).trim();
-      const v = sp.slice(idx + 2).trim();
+      const k = sp.slice(0, idx).trim(), v = sp.slice(idx + 2).trim();
       if (!ALLOWED_SPEC_KEYS.has(k) || !v) continue;
       if (!byKey.has(k)) byKey.set(k, []);
       byKey.get(k).push(v);
@@ -807,9 +942,7 @@ async function handleGetProducts(url, env) {
       totalProducts: totalProdsRow ? totalProdsRow.cnt : 0,
       totalOffers: totalOffersRow ? totalOffersRow.cnt : 0,
       multiStoreProducts: multiRow ? multiRow.cnt : 0,
-      lastSync: lastSyncRow ? lastSyncRow.value : null,
-      telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN),
-      telegramBot: env.TELEGRAM_BOT_USERNAME || ''
+      lastSync: lastSyncRow ? lastSyncRow.value : null
     },
     brands: brandsRes.results || [],
     specFacets: facetResults.filter((f) => f.values && f.values.length >= 2),
@@ -823,50 +956,37 @@ async function handleSuggest(url, env) {
   const parsed = parseSearchQuery(qRaw);
   const ftsQuery = buildFtsMatchString(parsed.tokens);
   const matchedCats = ALL_CATEGORIES.filter((c) => parsed.tokens.some((t) => c.name.toLowerCase().includes(t))).slice(0, 4);
-
   let products = [];
   if (ftsQuery) {
     const res = await env.DB.prepare(
       `SELECT p.id, p.slug, p.title, p.category_id, p.cat_name, p.img_url, p.min_price, p.offers_count
        FROM products_fts f JOIN master_products p ON p.id = f.rowid
-       WHERE products_fts MATCH ?
-       ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC LIMIT 6`
+       WHERE products_fts MATCH ? ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC LIMIT 6`
     ).bind(ftsQuery).all();
-    products = (res.results || []).map((r) => ({
-      id: r.id, slug: r.slug, title: r.title, cat: r.category_id, catName: r.cat_name, img: r.img_url, minPrice: r.min_price, offersCount: r.offers_count
-    }));
+    products = (res.results || []).map((r) => ({ id: r.id, slug: r.slug, title: r.title, cat: r.category_id, catName: r.cat_name, img: r.img_url, minPrice: r.min_price, offersCount: r.offers_count }));
   }
   return jsonRes({ categories: matchedCats, products }, 200, 15);
 }
 
 async function handleGetProductDetail(idOrSlug, env) {
   const isNum = /^\d+$/.test(idOrSlug);
-  const prod = await env.DB.prepare(
-    isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?'
-  ).bind(isNum ? parseInt(idOrSlug, 10) : idOrSlug).first();
+  const prod = await env.DB.prepare(isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?')
+    .bind(isNum ? parseInt(idOrSlug, 10) : idOrSlug).first();
   if (!prod) return jsonRes({ error: 'Товар не найден' }, 404);
 
   const [offersRes, histRes] = await Promise.all([
     env.DB.prepare('SELECT * FROM store_offers WHERE product_id = ? AND is_stale = 0 ORDER BY in_stock DESC, price ASC').bind(prod.id).all(),
     env.DB.prepare('SELECT day_date AS date, min_price AS price, avg_price AS avgPrice FROM price_history WHERE product_id = ? ORDER BY day_date DESC LIMIT 30').bind(prod.id).all()
   ]);
-
   const data = mapProductRow(prod);
   data.offers = (offersRes.results || []).map((o) => {
     const st = STORE_MAP[o.store_id] || {};
-    return {
-      storeId: o.store_id, storeName: o.store_name, color: st.color || '#2563eb',
-      price: o.price, oldPrice: o.old_price, inStock: o.in_stock === 1,
-      delivery: o.delivery, url: o.url, sourceType: o.source_type, updatedAt: o.updated_at
-    };
+    return { storeId: o.store_id, storeName: o.store_name, color: st.color || '#059669', price: o.price, oldPrice: o.old_price, inStock: o.in_stock === 1, delivery: o.delivery, url: o.url, sourceType: o.source_type, updatedAt: o.updated_at };
   });
   data.history = (histRes.results || []).reverse();
   return jsonRes(data, 200, 10);
 }
 
-// ============================================================================
-// SSR SEO + OPENGRAPH + JSON-LD PRODUCT (Для Google, Яндекса, Telegram, WhatsApp)
-// ============================================================================
 async function handleSeoHtml(request, url, env) {
   const assetRes = await env.ASSETS.fetch(request);
   const contentType = assetRes.headers.get('content-type') || '';
@@ -879,42 +999,27 @@ async function handleSeoHtml(request, url, env) {
   let html = await assetRes.text();
   let pageTitle = 'QaiArzan — Сравнение цен в Казахстане';
   let pageDesc = 'Сравнение актуальных цен на электронику и бытовую технику в магазинах Казахстана.';
-  let ogImage = '';
-  let jsonLd = null;
+  let ogImage = '', jsonLd = null;
 
   try {
     if (pSlug) {
       const isNum = /^\d+$/.test(pSlug);
-      const prod = await env.DB.prepare(
-        isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?'
-      ).bind(isNum ? parseInt(pSlug, 10) : pSlug).first();
-
+      const prod = await env.DB.prepare(isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?')
+        .bind(isNum ? parseInt(pSlug, 10) : pSlug).first();
       if (prod) {
         pageTitle = `${prod.title} — от ${fmtKzt(prod.min_price)} | QaiArzan РК`;
-        pageDesc = `Сравнить цены на ${prod.title} в Казахстане: от ${fmtKzt(prod.min_price)} (${prod.offers_count} предл.). Актуальное наличие и история цен.`;
-        ogImage = prod.img_url || '';
+        pageDesc = `Сравнить цены на ${prod.title} в Казахстане: от ${fmtKzt(prod.min_price)} (${prod.offers_count} предл.).`;
+        ogImage = !isMissingOrPlaceholderImg(prod.img_url, prod.category_id) ? prod.img_url : '';
         jsonLd = {
-          '@context': 'https://schema.org',
-          '@type': 'Product',
-          name: prod.title,
-          image: prod.img_url ? [prod.img_url] : undefined,
-          brand: { '@type': 'Brand', name: prod.brand },
+          '@context': 'https://schema.org', '@type': 'Product', name: prod.title,
+          image: ogImage ? [ogImage] : undefined, brand: { '@type': 'Brand', name: prod.brand },
           sku: prod.mpn || String(prod.id),
-          offers: {
-            '@type': 'AggregateOffer',
-            priceCurrency: 'KZT',
-            lowPrice: prod.min_price,
-            highPrice: prod.max_price || prod.min_price,
-            offerCount: prod.offers_count || 1,
-            availability: prod.in_stock === 1 ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
-            url: url.href
-          }
+          offers: { '@type': 'AggregateOffer', priceCurrency: 'KZT', lowPrice: prod.min_price, highPrice: prod.max_price || prod.min_price, offerCount: prod.offers_count || 1, availability: prod.in_stock === 1 ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock', url: url.href }
         };
       }
     } else if (catId && CAT_MAP[catId]) {
-      const cName = CAT_MAP[catId];
-      pageTitle = `${cName} — сравнение цен в Казахстане | QaiArzan`;
-      pageDesc = `Актуальные цены на ${cName.toLowerCase()} в Technodom, Sulpak, Белый Ветер, Alser. Фильтры по характеристикам и поиск лучшей цены в РК.`;
+      pageTitle = `${CAT_MAP[catId]} — сравнение цен в Казахстане | QaiArzan`;
+      pageDesc = `Актуальные цены на ${CAT_MAP[catId].toLowerCase()} в Technodom, Sulpak, Белый Ветер, Alser.`;
     }
   } catch {}
 
@@ -940,26 +1045,17 @@ async function handleSeoHtml(request, url, env) {
 }
 
 async function handleSitemap(origin, env) {
-  const rows = await env.DB.prepare(
-    'SELECT slug, updated_at FROM master_products ORDER BY offers_count DESC, popularity DESC, id DESC LIMIT 10000'
-  ).all();
+  const rows = await env.DB.prepare('SELECT slug, updated_at FROM master_products ORDER BY offers_count DESC, popularity DESC, id DESC LIMIT 10000').all();
   const today = new Date().toISOString().slice(0, 10);
   const parts = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
     `<url><loc>${origin}/</loc><lastmod>${today}</lastmod><changefreq>hourly</changefreq><priority>1.0</priority></url>`
   ];
-  for (const c of ALL_CATEGORIES) {
-    parts.push(`<url><loc>${origin}/?cat=${c.id}</loc><lastmod>${today}</lastmod><changefreq>daily</changefreq><priority>0.8</priority></url>`);
-  }
-  for (const r of (rows.results || [])) {
-    const dt = String(r.updated_at || today).slice(0, 10);
-    parts.push(`<url><loc>${origin}/?p=${encodeURIComponent(r.slug)}</loc><lastmod>${dt}</lastmod><changefreq>daily</changefreq><priority>0.6</priority></url>`);
-  }
+  for (const c of ALL_CATEGORIES) parts.push(`<url><loc>${origin}/?cat=${c.id}</loc><lastmod>${today}</lastmod><changefreq>daily</changefreq><priority>0.8</priority></url>`);
+  for (const r of (rows.results || [])) parts.push(`<url><loc>${origin}/?p=${encodeURIComponent(r.slug)}</loc><lastmod>${String(r.updated_at || today).slice(0, 10)}</lastmod><changefreq>daily</changefreq><priority>0.6</priority></url>`);
   parts.push('</urlset>');
-  return new Response(parts.join('\n'), {
-    headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=1800' }
-  });
+  return new Response(parts.join('\n'), { headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=1800' } });
 }
 
 export default {
@@ -970,7 +1066,7 @@ export default {
     const { pathname, origin } = url;
 
     if (pathname === '/robots.txt') {
-      return new Response(`User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`, {
+      return new Response(`User-agent: *\nAllow: /\nDisallow: /admin\nSitemap: ${origin}/sitemap.xml\n`, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' }
       });
     }
@@ -980,22 +1076,21 @@ export default {
       try {
         if (pathname === '/api/health') {
           const row = await env.DB.prepare("SELECT value FROM system_state WHERE key = 'schema_version'").first();
-          return jsonRes({
-            ok: true,
-            version: '3.6.0',
-            schema: row ? row.value : 'unknown',
-            telegram: Boolean(env.TELEGRAM_BOT_TOKEN)
-          });
+          return jsonRes({ ok: true, version: '3.7.0', schema: row ? row.value : 'unknown', telegram: Boolean(env.TELEGRAM_BOT_TOKEN) });
         }
         if (pathname === '/api/telegram/webhook' && request.method === 'POST') return await handleTelegramWebhook(request, env, origin);
         if (pathname === '/api/admin/telegram-setup' && request.method === 'POST') return await handleTelegramSetup(request, env, origin);
+        if (pathname === '/api/admin/overview' && request.method === 'GET') return await handleAdminOverview(request, env);
+        if (pathname === '/api/admin/feeds' || pathname.startsWith('/api/admin/feeds/')) return await handleAdminFeeds(request, url, env);
+        if (pathname === '/api/admin/catalog-index' && request.method === 'GET') return await handleAdminCatalogIndex(request, url, env);
+        if (pathname === '/api/admin/merge' && request.method === 'POST') return await handleAdminMerge(request, env);
         if (pathname === '/api/admin/ingest' && request.method === 'POST') return await handleBulkIngest(request, env, ctx, origin);
         if (pathname === '/api/admin/thin' && request.method === 'GET') return await handleAdminThin(request, url, env);
         if (pathname === '/api/admin/enrich' && request.method === 'POST') return await handleAdminEnrich(request, env);
-        if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
-        if (pathname === '/api/suggest' && request.method === 'GET') return await handleSuggest(url, env);
 
+        if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
         if (pathname === '/api/products/batch' && request.method === 'GET') return await handleGetProductsBatch(url, env);
+        if (pathname === '/api/suggest' && request.method === 'GET') return await handleSuggest(url, env);
 
         const prodMatch = pathname.match(/^\/api\/products\/([^/]+)$/);
         if (prodMatch && request.method === 'GET') return await handleGetProductDetail(decodeURIComponent(prodMatch[1]), env);
@@ -1006,11 +1101,7 @@ export default {
             env.DB.prepare('SELECT * FROM ingest_logs ORDER BY id DESC LIMIT 20').all()
           ]);
           const byStore = Object.fromEntries((countsRes.results || []).map((r) => [r.store_id, r]));
-          const stores = STORES.map((s) => ({
-            ...s,
-            offersCount: byStore[s.id] ? byStore[s.id].cnt : 0,
-            lastSync: byStore[s.id] ? byStore[s.id].last_upd : null
-          }));
+          const stores = STORES.map((s) => ({ ...s, offersCount: byStore[s.id]?.cnt || 0, lastSync: byStore[s.id]?.last_upd || null }));
           return jsonRes({ stores, recentLogs: logsRes.results || [] }, 200, 15);
         }
 
@@ -1019,17 +1110,12 @@ export default {
             `SELECT a.*, p.title AS product_title, p.slug AS product_slug, p.img_url, p.min_price AS live_min_price
              FROM price_alerts a JOIN master_products p ON p.id = a.product_id ORDER BY a.id DESC LIMIT 50`
           ).all();
-          return jsonRes({
-            alerts: res.results || [],
-            telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN),
-            telegramBot: env.TELEGRAM_BOT_USERNAME || ''
-          });
+          return jsonRes({ alerts: res.results || [], telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN) });
         }
 
         if (pathname === '/api/alerts' && request.method === 'POST') {
           const b = await request.json();
-          const pid = parseInt(b.productId, 10);
-          const target = parseInt(b.targetPrice, 10);
+          const pid = parseInt(b.productId, 10), target = parseInt(b.targetPrice, 10);
           const contact = String(b.contact || '').trim().slice(0, 80);
           if (!pid || !target || target < 500) return jsonRes({ error: 'Неверные параметры подписки' }, 400);
           const p = await env.DB.prepare('SELECT id, title, slug, min_price FROM master_products WHERE id = ?').bind(pid).first();
@@ -1037,18 +1123,16 @@ export default {
           const nowIso = new Date().toISOString();
           const status = p.min_price <= target ? 'triggered' : 'active';
           await env.DB.prepare(
-            `INSERT INTO price_alerts (product_id, target_price, current_price, contact, city, status, created_at, triggered_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO price_alerts (product_id, target_price, current_price, contact, city, status, created_at, triggered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
           ).bind(pid, target, p.min_price, contact, String(b.city || 'Балхаш').slice(0, 40), status, nowIso, status === 'triggered' ? nowIso : null).run();
 
           let tgSent = false;
           if (env.TELEGRAM_BOT_TOKEN && (contact || env.TELEGRAM_ADMIN_CHAT_ID)) {
             const link = `${origin}/?p=${encodeURIComponent(p.slug)}`;
             const msgText = status === 'triggered'
-              ? `🔔 <b>Цена уже достигла цели!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💸 Сейчас: <b>${fmtKzt(p.min_price)}</b> (цель: ${fmtKzt(target)})\n👉 <a href="${link}">Открыть на QaiArzan</a>`
-              : `✅ <b>Подписка на цену активна!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💰 Текущая цена: ${fmtKzt(p.min_price)}\n🎯 Сообщим, когда упадёт до: <b>${fmtKzt(target)}</b>\n👉 <a href="${link}">Карточка товара</a>`;
-            const tgRes = await sendTelegramMessage(env, contact, msgText);
-            tgSent = tgRes.ok;
+              ? `🔔 <b>Цена уже достигла цели!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💸 Сейчас: <b>${fmtKzt(p.min_price)}</b>\n👉 <a href="${link}">Открыть на QaiArzan</a>`
+              : `✅ <b>Подписка на цену активна!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💰 Сейчас: ${fmtKzt(p.min_price)}\n🎯 Цель: <b>${fmtKzt(target)}</b>\n👉 <a href="${link}">Карточка товара</a>`;
+            tgSent = (await sendTelegramMessage(env, contact, msgText)).ok;
           }
           return jsonRes({ ok: true, status, tgSent });
         }
@@ -1102,12 +1186,15 @@ export default {
     }
 
     if (env.ASSETS) {
+      if (pathname === '/admin' || pathname === '/admin/') {
+        return env.ASSETS.fetch(new Request(new URL('/admin.html', origin), request));
+      }
       if (pathname === '/' || pathname === '/index.html') {
         return await handleSeoHtml(request, url, env);
       }
       return env.ASSETS.fetch(request);
     }
-    return new Response('QaiArzan 3.5 API ready', { status: 200 });
+    return new Response('QaiArzan 3.7 API ready', { status: 200 });
   },
 
   async scheduled(event, env, ctx) {

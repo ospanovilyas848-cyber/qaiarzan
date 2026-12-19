@@ -40,10 +40,17 @@ jobs:
           STORES="${{ github.event.inputs.stores || 'technodom,sulpak,shopkz,alser' }}"
           node harvester/run.js --live --stores="$STORES" --pages="$PAGES"
 
-      - name: Auto-enrich missing photos and specs
+      - name: Sync enabled partner YML feeds from Admin Panel
+        env:
+          QAIARZAN_API_URL: ${{ secrets.QAIARZAN_API_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+        run: node harvester/run.js --yml-all
+
+      - name: Auto-deduplicate and enrich photos/specs
         env:
           QAIARZAN_API_URL: ${{ secrets.QAIARZAN_API_URL }}
           INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
         run: |
-          node harvester/enrich.js --photos-only
+          node harvester/dedup.js --apply
+          node harvester/enrich.js --photos-only --limit=80
           node harvester/enrich.js --deep --limit=35

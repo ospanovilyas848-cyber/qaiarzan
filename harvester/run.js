@@ -193,9 +193,53 @@ async function runYml(args) {
   console.log(`\n🎉 YML завершён! Принято: ${stats.accepted}, отсеяно: ${stats.rejected} | новых=${totalCreated}, цен=${totalOffers}, дополнено=${totalEnriched}\n`);
 }
 
+async function runYmlAll(args) {
+  if (!INGEST_SECRET) throw new Error('Не задан INGEST_SECRET');
+  console.log('\n📡 Загрузка списка активных YML-фидов из админ-панели...');
+  const res = await fetch(`${API_URL}/api/admin/feeds?enabled=1`, { headers: { Authorization: `Bearer ${INGEST_SECRET}` } });
+  const data = await res.json();
+  const feeds = data.feeds || [];
+  if (!feeds.length) {
+    console.log('   ℹ️ Активных YML-фидов пока нет (добавь их в /admin).\n');
+    return;
+  }
+  for (const f of feeds) {
+    console.log(`\n📄 Импорт фида: "${f.name}" [${f.store_id}] -> ${f.url}`);
+    let totalCreated = 0, totalOffers = 0;
+    try {
+      const stats = await streamYmlSource({
+        url: f.url,
+        storeId: f.store_id,
+        batchSize: 50,
+        maxItems: parseInt(args.limit || '15000', 10),
+        async onBatch(items) {
+          const r = await sendBatchToWorker(f.store_id, 'yml', items);
+          totalCreated += r.created || 0;
+          totalOffers += r.updatedOffers || 0;
+        }
+      });
+      const statusMsg = `OK · +${totalCreated} нов., ${totalOffers} цен`;
+      await fetch(`${API_URL}/api/admin/feeds/${f.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INGEST_SECRET}` },
+        body: JSON.stringify({ lastStatus: statusMsg, totalSeen: stats.seen, totalImported: stats.accepted, touchRun: true })
+      });
+      console.log(`   ✅ ${statusMsg} (просмотрено ${stats.seen}, принято ${stats.accepted})`);
+    } catch (err) {
+      await fetch(`${API_URL}/api/admin/feeds/${f.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${INGEST_SECRET}` },
+        body: JSON.stringify({ lastStatus: `Ошибка: ${err.message.slice(0, 80)}`, touchRun: true })
+      });
+      console.log(`   ❌ Ошибка фида: ${err.message}`);
+    }
+  }
+  console.log('');
+}
 const args = parseArgs(process.argv);
 if (args.probe) await runProbe();
 else if (args.inspect) await runInspect(String(args.inspect));
+else if (args['yml-all']) await runYmlAll(args);
 else if (args.yml || args['yml-file']) await runYml(args);
 else if (args.live) await runLive(args);
 else {
