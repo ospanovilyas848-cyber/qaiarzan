@@ -83,7 +83,7 @@ function buildStrictSignature(item) {
     // Срезаем технодомовский хвост "/6.9/48" после памяти
     .replace(/(\d+\s*(?:гб|gb|тб|tb))\/\d+(?:\.\d+)?(?:\/\d+(?:\.\d+)?)*/gi, '$1 ')
     // Стандартизируем единицы
-    .replace(/\b(\d{1,2})\s*(?:gb|гб)?\s*\/\s*(\d{2,4})\s*(gb|гб|tb|тб)\b/gi, ' $1ram $2$3 ')
+    .replace(/\b(\d{1,2})\s*(?:gb|гб)?\s*\/\s*(32|64|128|256|512|1024)\s*(gb|гб)?\b/gi, ' $1ram $2gb ').replace(/\b(\d{1,2})\s*(?:gb|гб)?\s*\/\s*(\d{1,2})\s*(tb|тб)\b/gi, ' $1ram $2tb ')
     .replace(/\b(\d+)\s*(гб|gb)\b/gi, ' $1gb ')
     .replace(/\b(\d+)\s*(тб|tb)\b/gi, ' $1tb ')
     .replace(/\b(\d+)\s*(гц|hz)\b/gi, ' $1hz ')
@@ -229,7 +229,8 @@ async function main() {
 
         // Проверка совместимости объёма и тира
         const candSig = sigById.get(cand.id);
-        if (keepSig.mainCap && candSig.mainCap && keepSig.mainCap !== candSig.mainCap) continue;
+        if (keepSig.mainCap !== candSig.mainCap) continue;
+        if (COLOR_SENSITIVE_CATS.has(keep.categoryId) && keepSig.color && candSig.color && keepSig.color !== candSig.color) continue;
         if (keepSig.tierKey !== candSig.tierKey) continue;
 
         // Склеиваем только если это реально добавит новый магазин к карточке (либо 100% совпадение MPN)
