@@ -1,0 +1,41 @@
+name: QaiArzan Auto-Harvest Prices
+
+on:
+  schedule:
+    # Автоматическое обновление цен каждые 4 часа круглосуточно
+    - cron: '15 4,16 * * *'
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: 'Сколько страниц брать на категорию'
+        required: false
+        default: '5'
+      stores:
+        description: 'Магазины через запятую'
+        required: false
+        default: 'technodom,sulpak,shopkz,alser'
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Probe KZ stores
+        run: node harvester/run.js --probe
+
+      - name: Harvest live prices into Cloudflare D1
+        env:
+          QAIARZAN_API_URL: ${{ secrets.QAIARZAN_API_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+        run: |
+          PAGES="${{ github.event.inputs.pages || '5' }}"
+          STORES="${{ github.event.inputs.stores || 'technodom,sulpak,shopkz,alser' }}"
+          node harvester/run.js --live --stores="$STORES" --pages="$PAGES"

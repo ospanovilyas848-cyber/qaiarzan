@@ -1,0 +1,19 @@
+name = "qaiarzan"
+main = "worker/index.js"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "qaiarzan-db"
+database_id = "f98cde22-c669-4624-923a-c46777218f63"
+
+[vars]
+APP_VERSION = "3.0.0"
+DEFAULT_CITY = "Балхаш"
+
+[triggers]
+crons = ["0 */2 * * *"]

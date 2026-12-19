@@ -1,0 +1,708 @@
+/**
+ * QaiArzan 3.2 — Cloudflare Worker API (D1 + FTS5 + Delta-Only Bulk Ingest + SEO Sitemap)
+ */
+import { STORES, STORE_MAP, ALL_CATEGORIES, CAT_MAP } from '../shared/catalog-config.js';
+
+const JSON_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+};
+
+function jsonRes(data, status = 200, cacheSeconds = 0) {
+  const headers = { ...JSON_HEADERS };
+  if (cacheSeconds > 0) headers['Cache-Control'] = `public, max-age=${cacheSeconds}`;
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+const EN_TO_RU = {
+  q:'й',w:'ц',e:'у',r:'к',t:'е',y:'н',u:'г',i:'ш',o:'щ',p:'з','[':'х',']':'ъ',
+  a:'ф',s:'ы',d:'в',f:'а',g:'п',h:'р',j:'о',k:'л',l:'д',';':'ж',"'":'э',
+  z:'я',x:'ч',c:'с',v:'м',b:'и',n:'т',m:'ь',',':'б','.':'ю'
+};
+
+const SYNONYMS = {
+  'видюха': 'видеокарта', 'видяха': 'видеокарта', 'видюхи': 'видеокарта', 'gpu': 'видеокарта',
+  'моник': 'монитор', 'моники': 'монитор', 'монтор': 'монитор',
+  'ноут': 'ноутбук', 'ноуты': 'ноутбук', 'лаптоп': 'ноутбук', 'макбук': 'macbook',
+  'айфон': 'iphone', 'айфан': 'iphone', 'ифон': 'iphone', 'эпл': 'apple',
+  'самсунг': 'samsung', 'самса': 'samsung', 'сяоми': 'xiaomi', 'ксиоми': 'xiaomi', 'ксяоми': 'xiaomi', 'редми': 'redmi',
+  'клава': 'клавиатура', 'пернетақта': 'клавиатура', 'клавиатуры': 'клавиатура',
+  'мышка': 'мышь', 'тінтуір': 'мышь',
+  'уши': 'наушники', 'құлаққап': 'наушники', 'аирподс': 'airpods', 'эирподс': 'airpods',
+  'проц': 'процессор', 'материнка': 'материнская', 'оперативка': 'оперативная', 'озу': 'ddr',
+  'ссд': 'ssd', 'хдд': 'hdd', 'бп': 'блок питания',
+  'телик': 'телевизор', 'теледидар': 'телевизор', 'тв': 'телевизор',
+  'холодос': 'холодильник', 'тоңазытқыш': 'холодильник',
+  'стиралка': 'стиральная', 'пылисос': 'пылесос', 'шаңсорғыш': 'пылесос', 'дайсон': 'dyson',
+  'микроволновка': 'микроволновая', 'плойка': 'playstation', 'пс5': 'ps5',
+  'телефон': 'смартфон', 'смартфоны': 'смартфон', 'кофеварка': 'кофемашина'
+};
+
+const KEEP_LATIN = /^(rtx|gtx|rx|ips|oled|qled|qhd|uhd|fhd|hz|gb|tb|mb|pro|max|ultra|mini|air|plus|lite|se|fe|m1|m2|m3|m4|ps5|xbox|ddr4|ddr5|ssd|hdd|nvme|sata|amd|intel|ryzen|core|asus|aoc|msi|lg|hp|dell|acer|apple|iphone|ipad|macbook|airpods|samsung|galaxy|xiaomi|redmi|poco|huawei|honor|realme|oppo|vivo|tecno|infinix|lenovo|logitech|razer|hyperx|steelseries|dyson|bosch|philips|sony|jbl|canon|epson|gigabyte|palit|sapphire|kingston|wd|seagate|deepcool|corsair|baseus|ugreen|anker|roborock|dreame|delonghi|tefal|gorenje|haier|atlant|tp-link|keenetic|wifi|anc|usb|hdmi|gan|dpi|rgb|led|4k|5g|\d+[a-z]+|[a-z]+\d+)$/i;
+
+function fixLayout(word) {
+  return word.split('').map((c) => EN_TO_RU[c] || c).join('');
+}
+
+function parseSearchQuery(raw) {
+  let q = String(raw || '').trim().toLowerCase();
+  let minPrice = null;
+  let maxPrice = null;
+
+  const maxM = q.match(/(?:до|меньше|<)\s*(\d[\d\s]{2,})/);
+  if (maxM) { maxPrice = parseInt(maxM[1].replace(/\s+/g, ''), 10); q = q.replace(maxM[0], ' '); }
+  const minM = q.match(/(?:от|больше|>)\s*(\d[\d\s]{2,})/);
+  if (minM) { minPrice = parseInt(minM[1].replace(/\s+/g, ''), 10); q = q.replace(minM[0], ' '); }
+
+  q = q
+    .replace(/\b(rtx|gtx|rx|iphone|ipad|galaxy|pixel|redmi|poco|ryzen|ps)(\d)/gi, '$1 $2')
+    .replace(/(\d)(gb|tb|гб|тб|гц|hz|вт|w)\b/gi, '$1 $2');
+
+  const rawTokens = q.split(/[\s,;/\\|()\[\]"'«»]+/).filter((t) => t.length >= 1);
+  const tokens = [];
+
+  for (const rawTok of rawTokens) {
+    let tok = rawTok.replace(/[^\p{L}\p{N}.+-]/gu, '');
+    if (!tok) continue;
+    if (SYNONYMS[tok]) { tokens.push(...SYNONYMS[tok].split(' ')); continue; }
+    if (/[a-z]/.test(tok) && !KEEP_LATIN.test(tok)) {
+      const ru = fixLayout(tok);
+      if (SYNONYMS[ru]) { tokens.push(...SYNONYMS[ru].split(' ')); continue; }
+      if (/^[а-яё]+$/.test(ru) && ru.length >= 3) { tokens.push(ru); continue; }
+    }
+    tokens.push(tok);
+  }
+  return { tokens: tokens.slice(0, 8), minPrice, maxPrice };
+}
+
+function buildFtsMatchString(tokens) {
+  if (!tokens.length) return '';
+  return tokens
+    .map((t) => {
+      const clean = t.replace(/["*^:(){}\[\]\\-]/g, '').trim();
+      if (!clean) return '';
+      return clean.length >= 2 ? `"${clean}"*` : `"${clean}"`;
+    })
+    .filter(Boolean)
+    .join(' AND ');
+}
+
+function mapProductRow(row) {
+  let specs = {};
+  try { specs = JSON.parse(row.specs_json || '{}'); } catch {}
+  return {
+    id: row.id, slug: row.slug, matchKey: row.match_key, gtinEan: row.gtin_ean, mpn: row.mpn,
+    title: row.title, brand: row.brand, cat: row.category_id, catName: row.cat_name,
+    img: row.img_url, specs, minPrice: row.min_price, maxPrice: row.max_price, avgPrice: row.avg_price,
+    offersCount: row.offers_count, inStock: row.in_stock === 1, priceDrop: row.price_drop_pct,
+    popularity: row.popularity, updatedAt: row.updated_at
+  };
+}
+
+// ============================================================================
+// DELTA-ONLY BULK INGEST API (Экономия до 90% записей D1)
+// ============================================================================
+async function handleBulkIngest(request, env) {
+  const secret = env.INGEST_SECRET;
+  if (!secret) return jsonRes({ error: 'Не задан INGEST_SECRET' }, 500);
+  if ((request.headers.get('Authorization') || '') !== `Bearer ${secret}`) {
+    return jsonRes({ error: 'Неверный токен авторизации' }, 401);
+  }
+
+  const startedAt = Date.now();
+  let body;
+  try { body = await request.json(); } catch { return jsonRes({ error: 'Некорректный JSON' }, 400); }
+
+  const storeId = String(body.storeId || '').trim();
+  const sourceType = String(body.sourceType || 'yml').trim();
+  const items = Array.isArray(body.items) ? body.items : [];
+
+  if (!STORE_MAP[storeId]) return jsonRes({ error: `Неизвестный storeId: ${storeId}` }, 400);
+  if (items.length === 0) return jsonRes({ ok: true, received: 0, created: 0, updatedOffers: 0, skipped: 0 });
+  if (items.length > 200) return jsonRes({ error: 'Максимум 200 товаров в пачке' }, 400);
+
+  const storeInfo = STORE_MAP[storeId];
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const dayDate = nowIso.slice(0, 10);
+  const refreshThresholdIso = new Date(nowMs - 96 * 3600 * 1000).toISOString(); // 4 дня
+
+  const validMap = new Map();
+  let skipped = 0;
+
+  for (const raw of items) {
+    const title = String(raw.title || '').trim();
+    const matchKey = String(raw.matchKey || '').trim().toLowerCase();
+    const catId = String(raw.categoryId || '').trim();
+    const price = Math.round(Number(raw.price) || 0);
+    const url = String(raw.url || '').trim();
+
+    if (!title || !matchKey || !CAT_MAP[catId] || price < 300 || price > 25000000 || !url) {
+      skipped++;
+      continue;
+    }
+
+    const prev = validMap.get(matchKey);
+    if (!prev || price < prev.price) {
+      const specsObj = (raw.specs && typeof raw.specs === 'object') ? raw.specs : {};
+      const specsText = Object.entries(specsObj).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 400);
+      validMap.set(matchKey, {
+        matchKey,
+        slug: String(raw.slug || matchKey).replace(/[^a-z0-9-]+/gi, '-').replace(/^-|-$/g, '').slice(0, 90),
+        gtinEan: raw.gtinEan ? String(raw.gtinEan).replace(/\D/g, '').slice(0, 18) || null : null,
+        mpn: raw.mpn ? String(raw.mpn).trim().toUpperCase().slice(0, 48) || null : null,
+        title: title.slice(0, 220),
+        brand: String(raw.brand || 'KZ').trim().slice(0, 50) || 'KZ',
+        categoryId: catId,
+        catName: CAT_MAP[catId],
+        imgUrl: String(raw.imgUrl || '').trim() || 'https://static.shop.kz/upload/iblock/e36/tjy6bzwzkz0xeenqkgnziwxi4p081egc/187210n1.webp',
+        specsObj,
+        specsText,
+        externalId: String(raw.externalId || matchKey).slice(0, 80),
+        price,
+        oldPrice: raw.oldPrice && Number(raw.oldPrice) > price ? Math.round(Number(raw.oldPrice)) : null,
+        inStock: raw.inStock === false ? 0 : 1,
+        delivery: String(raw.delivery || '1–3 дня').slice(0, 40),
+        url: url.slice(0, 500),
+        popularity: Math.min(10000, Math.max(0, Math.round(Number(raw.popularity) || 50)))
+      });
+    }
+  }
+
+  const batchItems = Array.from(validMap.values());
+  if (batchItems.length === 0) {
+    return jsonRes({ ok: true, received: items.length, created: 0, updatedOffers: 0, skipped });
+  }
+
+  // 1. Поиск существующих master_products (чтения почти бесплатны — 5 млн/день!)
+  const matchKeys = batchItems.map((x) => x.matchKey);
+  const eans = batchItems.map((x) => x.gtinEan).filter(Boolean);
+  const mpns = batchItems.map((x) => x.mpn).filter(Boolean);
+
+  const existingByKey = new Map();
+  const existingByEan = new Map();
+  const existingByMpn = new Map();
+
+  const mkRes = await env.DB.prepare(
+    `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE match_key IN (${matchKeys.map(() => '?').join(',')})`
+  ).bind(...matchKeys).all();
+  for (const r of (mkRes.results || [])) {
+    existingByKey.set(r.match_key, r);
+    if (r.gtin_ean) existingByEan.set(r.gtin_ean, r);
+    if (r.mpn) existingByMpn.set(r.mpn, r);
+  }
+
+  if (eans.length > 0) {
+    const eRes = await env.DB.prepare(
+      `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE gtin_ean IN (${eans.map(() => '?').join(',')})`
+    ).bind(...eans).all();
+    for (const r of (eRes.results || [])) if (r.gtin_ean) existingByEan.set(r.gtin_ean, r);
+  }
+
+  if (mpns.length > 0) {
+    const mRes = await env.DB.prepare(
+      `SELECT id, match_key, gtin_ean, mpn, specs_json FROM master_products WHERE mpn IN (${mpns.map(() => '?').join(',')})`
+    ).bind(...mpns).all();
+    for (const r of (mRes.results || [])) if (r.mpn) existingByMpn.set(r.mpn, r);
+  }
+
+  const toInsert = [];
+  const enrichStmts = [];
+  const resolvedProductIds = new Map();
+  const existingPids = [];
+
+  for (const it of batchItems) {
+    const found =
+      (it.gtinEan && existingByEan.get(it.gtinEan)) ||
+      (it.mpn && existingByMpn.get(it.mpn)) ||
+      existingByKey.get(it.matchKey);
+
+    if (found) {
+      resolvedProductIds.set(it.matchKey, found.id);
+      existingPids.push(found.id);
+      if ((!found.specs_json || found.specs_json === '{}') && it.specsText.length > 3) {
+        enrichStmts.push(
+          env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?')
+            .bind(JSON.stringify(it.specsObj), it.specsText, found.id)
+        );
+      }
+    } else {
+      toInsert.push(it);
+    }
+  }
+
+  if (enrichStmts.length > 0) await env.DB.batch(enrichStmts);
+
+  // 2. Читаем текущие предложения этого магазина для существующих товаров,
+  // чтобы НЕ перезаписывать те, у которых цена и наличие НЕ изменились!
+  const existingOfferByPid = new Map();
+  if (existingPids.length > 0) {
+    const uniqEx = [...new Set(existingPids)];
+    const exOffRes = await env.DB.prepare(
+      `SELECT product_id, price, in_stock, is_stale, updated_at FROM store_offers WHERE store_id = ? AND product_id IN (${uniqEx.map(() => '?').join(',')})`
+    ).bind(storeId, ...uniqEx).all();
+    for (const o of (exOffRes.results || [])) existingOfferByPid.set(o.product_id, o);
+  }
+
+  // 3. Вставляем только действительно новые master_products
+  const newlyInsertedPids = new Set();
+  if (toInsert.length > 0) {
+    const insertStmts = toInsert.map((it, idx) => {
+      const uniqueSlug = `${it.slug}-${(nowMs % 100000).toString(36)}${idx}`;
+      return env.DB.prepare(
+        `INSERT OR IGNORE INTO master_products
+         (slug, match_key, gtin_ean, mpn, title, brand, category_id, cat_name, img_url, specs_json, specs_text, min_price, max_price, avg_price, offers_count, in_stock, price_drop_pct, popularity, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?, ?)`
+      ).bind(
+        uniqueSlug, it.matchKey, it.gtinEan, it.mpn, it.title, it.brand,
+        it.categoryId, it.catName, it.imgUrl, JSON.stringify(it.specsObj), it.specsText,
+        it.price, it.price, it.price, it.inStock, it.popularity, nowIso, nowIso
+      );
+    });
+    await env.DB.batch(insertStmts);
+
+    const insertedKeys = toInsert.map((x) => x.matchKey);
+    const insRes = await env.DB.prepare(
+      `SELECT id, match_key FROM master_products WHERE match_key IN (${insertedKeys.map(() => '?').join(',')})`
+    ).bind(...insertedKeys).all();
+    for (const r of (insRes.results || [])) {
+      resolvedProductIds.set(r.match_key, r.id);
+      newlyInsertedPids.add(r.id);
+    }
+  }
+
+  // 4. Пишем в store_offers ТОЛЬКО новые или реально изменившиеся цены
+  const offerStmts = [];
+  const needAggRecalcPids = new Set();
+  const newHistoryStmts = [];
+  let unchangedSkipped = 0;
+
+  for (const it of batchItems) {
+    const pid = resolvedProductIds.get(it.matchKey);
+    if (!pid) continue;
+
+    const prevOff = existingOfferByPid.get(pid);
+    if (
+      prevOff &&
+      prevOff.price === it.price &&
+      prevOff.in_stock === it.inStock &&
+      prevOff.is_stale === 0 &&
+      prevOff.updated_at >= refreshThresholdIso
+    ) {
+      // Цена и наличие не изменились — 0 записей в D1!
+      unchangedSkipped++;
+      continue;
+    }
+
+    offerStmts.push(
+      env.DB.prepare(
+        `INSERT INTO store_offers
+         (product_id, store_id, external_id, store_name, price, old_price, in_stock, delivery, url, source_type, is_stale, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+         ON CONFLICT(product_id, store_id) DO UPDATE SET
+           external_id = excluded.external_id,
+           price = excluded.price,
+           old_price = excluded.old_price,
+           in_stock = excluded.in_stock,
+           delivery = excluded.delivery,
+           url = excluded.url,
+           source_type = excluded.source_type,
+           is_stale = 0,
+           updated_at = excluded.updated_at`
+      ).bind(pid, storeId, it.externalId, storeInfo.name, it.price, it.oldPrice, it.inStock, it.delivery, it.url, sourceType, nowIso)
+    );
+
+    if (newlyInsertedPids.has(pid)) {
+      // Для только что созданного товара агрегаты уже заданы — пишем только точку истории
+      newHistoryStmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO price_history (product_id, day_date, min_price, avg_price, offers_count) VALUES (?, ?, ?, ?, 1)`
+        ).bind(pid, dayDate, it.price, it.price)
+      );
+    } else {
+      needAggRecalcPids.add(pid);
+    }
+  }
+
+  if (offerStmts.length > 0) await env.DB.batch(offerStmts);
+  if (newHistoryStmts.length > 0) await env.DB.batch(newHistoryStmts);
+
+  // 5. Пересчитываем агрегаты ТОЛЬКО для существующих карточек, где реально изменилась цена/добавился магазин
+  const pidList = Array.from(needAggRecalcPids);
+  if (pidList.length > 0) {
+    const [aggRes, alertsCntRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT product_id,
+           MIN(CASE WHEN in_stock = 1 THEN price END) AS min_stock_price,
+           MIN(price) AS min_any_price,
+           MAX(price) AS max_price,
+           CAST(AVG(price) AS INTEGER) AS avg_price,
+           COUNT(*) AS cnt,
+           MAX(in_stock) AS any_stock
+         FROM store_offers WHERE product_id IN (${pidList.map(() => '?').join(',')}) AND is_stale = 0
+         GROUP BY product_id`
+      ).bind(...pidList).all(),
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM price_alerts WHERE status = 'active'").first()
+    ]);
+
+    const hasActiveAlerts = (alertsCntRow?.cnt || 0) > 0;
+    const updateStmts = [];
+
+    for (const row of (aggRes.results || [])) {
+      const minP = row.min_stock_price || row.min_any_price || 0;
+      const maxP = row.max_price || minP;
+      const avgP = row.avg_price || minP;
+      const dropPct = avgP > minP ? Math.min(60, Math.round(((avgP - minP) / avgP) * 100)) : 0;
+
+      updateStmts.push(
+        env.DB.prepare(
+          `UPDATE master_products
+           SET min_price = ?, max_price = ?, avg_price = ?, offers_count = ?, in_stock = ?, price_drop_pct = ?, updated_at = ?
+           WHERE id = ?`
+        ).bind(minP, maxP, avgP, row.cnt, row.any_stock || 0, dropPct, nowIso, row.product_id),
+        env.DB.prepare(
+          `INSERT INTO price_history (product_id, day_date, min_price, avg_price, offers_count)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(product_id, day_date) DO UPDATE SET
+             min_price = MIN(price_history.min_price, excluded.min_price),
+             avg_price = excluded.avg_price,
+             offers_count = excluded.offers_count`
+        ).bind(row.product_id, dayDate, minP, avgP, row.cnt)
+      );
+
+      if (hasActiveAlerts) {
+        updateStmts.push(
+          env.DB.prepare(
+            `UPDATE price_alerts
+             SET current_price = ?,
+                 status = CASE WHEN ? <= target_price THEN 'triggered' ELSE status END,
+                 triggered_at = CASE WHEN ? <= target_price AND triggered_at IS NULL THEN ? ELSE triggered_at END
+             WHERE product_id = ? AND status = 'active'`
+          ).bind(minP, minP, minP, nowIso, row.product_id)
+        );
+      }
+    }
+
+    if (updateStmts.length > 0) await env.DB.batch(updateStmts);
+  }
+
+  const durationMs = Date.now() - startedAt;
+  if (offerStmts.length > 0 || toInsert.length > 0) {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO ingest_logs (store_id, source_type, received_count, created_products, updated_offers, skipped_count, duration_ms, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)`
+      ).bind(storeId, sourceType, items.length, toInsert.length, offerStmts.length, skipped + unchangedSkipped, durationMs, nowIso),
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('last_ingest_at', ?, ?)`
+      ).bind(nowIso, nowIso)
+    ]);
+  }
+
+  return jsonRes({
+    ok: true,
+    storeId,
+    received: items.length,
+    created: toInsert.length,
+    updatedOffers: offerStmts.length,
+    unchangedSkipped,
+    skipped,
+    durationMs
+  });
+}
+
+// ============================================================================
+// ПОИСК И КАТАЛОГ (FTS5 + ФИЛЬТРЫ + MULTI-STORE)
+// ============================================================================
+async function handleGetProducts(url, env) {
+  const qRaw = (url.searchParams.get('q') || '').trim();
+  const cat = (url.searchParams.get('cat') || 'all').trim();
+  const brandsParam = (url.searchParams.get('brands') || '').trim();
+  const storesParam = (url.searchParams.get('stores') || '').trim();
+  const minPriceParam = parseInt(url.searchParams.get('minPrice') || '', 10);
+  const maxPriceParam = parseInt(url.searchParams.get('maxPrice') || '', 10);
+  const inStockOnly = url.searchParams.get('inStock') !== '0';
+  const dropOnly = url.searchParams.get('dropOnly') === '1';
+  const multiOnly = url.searchParams.get('multiOnly') === '1';
+  const sort = (url.searchParams.get('sort') || 'popular').trim();
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10));
+  const perPage = Math.min(48, Math.max(6, parseInt(url.searchParams.get('perPage') || '24', 10)));
+
+  const parsed = parseSearchQuery(qRaw);
+  const effMin = !isNaN(minPriceParam) ? minPriceParam : parsed.minPrice;
+  const effMax = !isNaN(maxPriceParam) ? maxPriceParam : parsed.maxPrice;
+  const ftsQuery = buildFtsMatchString(parsed.tokens);
+
+  const where = [];
+  const binds = [];
+  let fromClause = 'FROM master_products p';
+
+  if (ftsQuery) {
+    fromClause = 'FROM products_fts f JOIN master_products p ON p.id = f.rowid';
+    where.push('products_fts MATCH ?');
+    binds.push(ftsQuery);
+  }
+  if (cat && cat !== 'all' && CAT_MAP[cat]) { where.push('p.category_id = ?'); binds.push(cat); }
+  if (inStockOnly) where.push('p.in_stock = 1');
+  if (dropOnly) where.push('p.price_drop_pct > 0');
+  if (multiOnly) where.push('p.offers_count >= 2');
+  if (effMin !== null && !isNaN(effMin)) { where.push('p.min_price >= ?'); binds.push(effMin); }
+  if (effMax !== null && !isNaN(effMax)) { where.push('p.min_price <= ?'); binds.push(effMax); }
+
+  if (brandsParam) {
+    const bList = brandsParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 15);
+    if (bList.length) {
+      where.push(`p.brand IN (${bList.map(() => '?').join(',')})`);
+      binds.push(...bList);
+    }
+  }
+  if (storesParam) {
+    const sList = storesParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 11);
+    if (sList.length) {
+      where.push(`EXISTS (SELECT 1 FROM store_offers o WHERE o.product_id = p.id AND o.is_stale = 0 AND o.store_id IN (${sList.map(() => '?').join(',')}))`);
+      binds.push(...sList);
+    }
+  }
+
+  const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+
+  let orderSql = 'ORDER BY p.offers_count DESC, p.popularity DESC, p.id DESC';
+  if (ftsQuery && sort === 'popular') orderSql = 'ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC';
+  else if (sort === 'price_asc') orderSql = 'ORDER BY p.min_price ASC, p.offers_count DESC';
+  else if (sort === 'price_desc') orderSql = 'ORDER BY p.min_price DESC';
+  else if (sort === 'offers_desc') orderSql = 'ORDER BY p.offers_count DESC, p.min_price ASC';
+  else if (sort === 'drop_desc') orderSql = 'ORDER BY p.price_drop_pct DESC, p.offers_count DESC';
+
+  const offset = (page - 1) * perPage;
+
+  const [countRow, listRes, totalProdsRow, totalOffersRow, multiRow, catCountsRes, brandsRes, lastSyncRow] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS cnt ${fromClause}${whereSql}`).bind(...binds).first(),
+    env.DB.prepare(`SELECT p.* ${fromClause}${whereSql} ${orderSql} LIMIT ? OFFSET ?`).bind(...binds, perPage, offset).all(),
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM master_products').first(),
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM store_offers WHERE is_stale = 0').first(),
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM master_products WHERE offers_count >= 2').first(),
+    env.DB.prepare('SELECT category_id, COUNT(*) AS cnt FROM master_products GROUP BY category_id').all(),
+    env.DB.prepare(
+      cat && cat !== 'all'
+        ? 'SELECT brand, COUNT(*) AS cnt FROM master_products WHERE category_id = ? GROUP BY brand ORDER BY cnt DESC LIMIT 24'
+        : 'SELECT brand, COUNT(*) AS cnt FROM master_products GROUP BY brand ORDER BY cnt DESC LIMIT 24'
+    ).bind(...(cat && cat !== 'all' ? [cat] : [])).all(),
+    env.DB.prepare("SELECT value FROM system_state WHERE key = 'last_ingest_at'").first()
+  ]);
+
+  const total = countRow ? countRow.cnt : 0;
+  const catCounts = {};
+  for (const r of (catCountsRes.results || [])) catCounts[r.category_id] = r.cnt;
+
+  return jsonRes({
+    items: (listRes.results || []).map(mapProductRow),
+    total, page, perPage, totalPages: Math.max(1, Math.ceil(total / perPage)),
+    stats: {
+      totalProducts: totalProdsRow ? totalProdsRow.cnt : 0,
+      totalOffers: totalOffersRow ? totalOffersRow.cnt : 0,
+      multiStoreProducts: multiRow ? multiRow.cnt : 0,
+      lastSync: lastSyncRow ? lastSyncRow.value : null
+    },
+    brands: brandsRes.results || [],
+    catCounts
+  }, 200, 15);
+}
+
+async function handleSuggest(url, env) {
+  const qRaw = (url.searchParams.get('q') || '').trim();
+  if (qRaw.length < 2) return jsonRes({ categories: [], products: [] });
+  const parsed = parseSearchQuery(qRaw);
+  const ftsQuery = buildFtsMatchString(parsed.tokens);
+  const matchedCats = ALL_CATEGORIES.filter((c) => parsed.tokens.some((t) => c.name.toLowerCase().includes(t))).slice(0, 4);
+
+  let products = [];
+  if (ftsQuery) {
+    const res = await env.DB.prepare(
+      `SELECT p.id, p.slug, p.title, p.cat_name, p.img_url, p.min_price, p.offers_count
+       FROM products_fts f JOIN master_products p ON p.id = f.rowid
+       WHERE products_fts MATCH ?
+       ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC LIMIT 6`
+    ).bind(ftsQuery).all();
+    products = (res.results || []).map((r) => ({
+      id: r.id, slug: r.slug, title: r.title, catName: r.cat_name, img: r.img_url, minPrice: r.min_price, offersCount: r.offers_count
+    }));
+  }
+  return jsonRes({ categories: matchedCats, products }, 200, 15);
+}
+
+async function handleGetProductDetail(idOrSlug, env) {
+  const isNum = /^\d+$/.test(idOrSlug);
+  const prod = await env.DB.prepare(
+    isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?'
+  ).bind(isNum ? parseInt(idOrSlug, 10) : idOrSlug).first();
+  if (!prod) return jsonRes({ error: 'Товар не найден' }, 404);
+
+  const [offersRes, histRes] = await Promise.all([
+    env.DB.prepare('SELECT * FROM store_offers WHERE product_id = ? AND is_stale = 0 ORDER BY in_stock DESC, price ASC').bind(prod.id).all(),
+    env.DB.prepare('SELECT day_date AS date, min_price AS price, avg_price AS avgPrice FROM price_history WHERE product_id = ? ORDER BY day_date DESC LIMIT 30').bind(prod.id).all()
+  ]);
+
+  const data = mapProductRow(prod);
+  data.offers = (offersRes.results || []).map((o) => {
+    const st = STORE_MAP[o.store_id] || {};
+    return {
+      storeId: o.store_id, storeName: o.store_name, color: st.color || '#2563eb',
+      price: o.price, oldPrice: o.old_price, inStock: o.in_stock === 1,
+      delivery: o.delivery, url: o.url, sourceType: o.source_type, updatedAt: o.updated_at
+    };
+  });
+  data.history = (histRes.results || []).reverse();
+  return jsonRes(data, 200, 10);
+}
+
+async function handleSitemap(origin, env) {
+  const rows = await env.DB.prepare(
+    'SELECT slug, updated_at FROM master_products ORDER BY offers_count DESC, popularity DESC, id DESC LIMIT 10000'
+  ).all();
+  const today = new Date().toISOString().slice(0, 10);
+  const parts = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    `<url><loc>${origin}/</loc><lastmod>${today}</lastmod><changefreq>hourly</changefreq><priority>1.0</priority></url>`
+  ];
+  for (const c of ALL_CATEGORIES) {
+    parts.push(`<url><loc>${origin}/?cat=${c.id}</loc><lastmod>${today}</lastmod><changefreq>daily</changefreq><priority>0.8</priority></url>`);
+  }
+  for (const r of (rows.results || [])) {
+    const dt = String(r.updated_at || today).slice(0, 10);
+    parts.push(`<url><loc>${origin}/?p=${encodeURIComponent(r.slug)}</loc><lastmod>${dt}</lastmod><changefreq>daily</changefreq><priority>0.6</priority></url>`);
+  }
+  parts.push('</urlset>');
+  return new Response(parts.join('\n'), {
+    headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=1800' }
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: JSON_HEADERS });
+
+    const url = new URL(request.url);
+    const { pathname, origin } = url;
+
+    if (pathname === '/robots.txt') {
+      return new Response(`User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`, {
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' }
+      });
+    }
+    if (pathname === '/sitemap.xml') return await handleSitemap(origin, env);
+
+    if (pathname.startsWith('/api/')) {
+      try {
+        if (pathname === '/api/health') {
+          const row = await env.DB.prepare("SELECT value FROM system_state WHERE key = 'schema_version'").first();
+          return jsonRes({ ok: true, version: '3.2.0', schema: row ? row.value : 'unknown' });
+        }
+        if (pathname === '/api/admin/ingest' && request.method === 'POST') return await handleBulkIngest(request, env);
+        if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
+        if (pathname === '/api/suggest' && request.method === 'GET') return await handleSuggest(url, env);
+
+        const prodMatch = pathname.match(/^\/api\/products\/([^/]+)$/);
+        if (prodMatch && request.method === 'GET') return await handleGetProductDetail(decodeURIComponent(prodMatch[1]), env);
+
+        if (pathname === '/api/stores' && request.method === 'GET') {
+          const [countsRes, logsRes] = await Promise.all([
+            env.DB.prepare('SELECT store_id, COUNT(*) AS cnt, MAX(updated_at) AS last_upd FROM store_offers WHERE is_stale = 0 GROUP BY store_id').all(),
+            env.DB.prepare('SELECT * FROM ingest_logs ORDER BY id DESC LIMIT 20').all()
+          ]);
+          const byStore = Object.fromEntries((countsRes.results || []).map((r) => [r.store_id, r]));
+          const stores = STORES.map((s) => ({
+            ...s,
+            offersCount: byStore[s.id] ? byStore[s.id].cnt : 0,
+            lastSync: byStore[s.id] ? byStore[s.id].last_upd : null
+          }));
+          return jsonRes({ stores, recentLogs: logsRes.results || [] }, 200, 15);
+        }
+
+        if (pathname === '/api/alerts' && request.method === 'GET') {
+          const res = await env.DB.prepare(
+            `SELECT a.*, p.title AS product_title, p.img_url, p.min_price AS live_min_price
+             FROM price_alerts a JOIN master_products p ON p.id = a.product_id ORDER BY a.id DESC LIMIT 50`
+          ).all();
+          return jsonRes({ alerts: res.results || [] });
+        }
+
+        if (pathname === '/api/alerts' && request.method === 'POST') {
+          const b = await request.json();
+          const pid = parseInt(b.productId, 10);
+          const target = parseInt(b.targetPrice, 10);
+          if (!pid || !target || target < 500) return jsonRes({ error: 'Неверные параметры подписки' }, 400);
+          const p = await env.DB.prepare('SELECT id, min_price FROM master_products WHERE id = ?').bind(pid).first();
+          if (!p) return jsonRes({ error: 'Товар не найден' }, 404);
+          const nowIso = new Date().toISOString();
+          const status = p.min_price <= target ? 'triggered' : 'active';
+          await env.DB.prepare(
+            `INSERT INTO price_alerts (product_id, target_price, current_price, contact, city, status, created_at, triggered_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(pid, target, p.min_price, String(b.contact || '').slice(0, 80), String(b.city || 'Балхаш').slice(0, 40), status, nowIso, status === 'triggered' ? nowIso : null).run();
+          return jsonRes({ ok: true, status });
+        }
+
+        const delAlert = pathname.match(/^\/api\/alerts\/(\d+)$/);
+        if (delAlert && request.method === 'DELETE') {
+          await env.DB.prepare('DELETE FROM price_alerts WHERE id = ?').bind(parseInt(delAlert[1], 10)).run();
+          return jsonRes({ ok: true });
+        }
+
+        if (pathname === '/api/bundle/optimize' && request.method === 'POST') {
+          const b = await request.json();
+          const ids = Array.isArray(b.ids) ? b.ids.map((x) => parseInt(x, 10)).filter(Boolean).slice(0, 20) : [];
+          if (!ids.length) return jsonRes({ splitTotal: 0, singleStoreOptions: [], items: [] });
+
+          const ph = ids.map(() => '?').join(',');
+          const [pRes, oRes] = await Promise.all([
+            env.DB.prepare(`SELECT id, title, category_id, img_url, min_price FROM master_products WHERE id IN (${ph})`).bind(...ids).all(),
+            env.DB.prepare(`SELECT product_id, store_id, store_name, price, url FROM store_offers WHERE product_id IN (${ph}) AND is_stale = 0 AND in_stock = 1 ORDER BY price ASC`).bind(...ids).all()
+          ]);
+          const offersByProd = {};
+          for (const o of (oRes.results || [])) {
+            if (!offersByProd[o.product_id]) offersByProd[o.product_id] = [];
+            offersByProd[o.product_id].push(o);
+          }
+
+          let splitTotal = 0;
+          const itemsOut = (pRes.results || []).map((p) => {
+            const best = (offersByProd[p.id] || [])[0];
+            const bestPrice = best ? best.price : p.min_price;
+            splitTotal += bestPrice;
+            return { id: p.id, title: p.title, cat: p.category_id, img: p.img_url, bestPrice, bestStore: best ? best.store_name : '—', bestUrl: best ? best.url : '#' };
+          });
+
+          const singleStoreOptions = STORES.map((st) => {
+            let total = 0, covered = 0;
+            for (const pid of ids) {
+              const found = (offersByProd[pid] || []).find((o) => o.store_id === st.id);
+              if (found) { total += found.price; covered++; }
+            }
+            return { storeId: st.id, storeName: st.name, color: st.color, total, covered, totalRequested: ids.length };
+          }).filter((x) => x.covered > 0).sort((a, b) => (b.covered - a.covered) || (a.total - b.total)).slice(0, 5);
+
+          return jsonRes({ splitTotal, items: itemsOut, singleStoreOptions });
+        }
+
+        return jsonRes({ error: 'API маршрут не найден' }, 404);
+      } catch (err) {
+        return jsonRes({ error: String(err && err.message ? err.message : err) }, 500);
+      }
+    }
+
+    if (env.ASSETS) return env.ASSETS.fetch(request);
+    return new Response('QaiArzan 3.2 API ready', { status: 200 });
+  },
+
+  // Лёгкий Cron: помечает устаревшими предложения старше 7 дней (чтобы не конфликтовать с Delta-Only)
+  async scheduled(event, env, ctx) {
+    if (!env.DB) return;
+    ctx.waitUntil((async () => {
+      const cutoff = new Date(Date.now() - 168 * 3600 * 1000).toISOString();
+      await env.DB.prepare('UPDATE store_offers SET is_stale = 1 WHERE updated_at < ? AND is_stale = 0').bind(cutoff).run();
+    })());
+  }
+};

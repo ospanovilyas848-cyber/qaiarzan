@@ -1,0 +1,18 @@
+{
+  "name": "qaiarzan",
+  "version": "3.0.0",
+  "description": "QaiArzan 3.0 — агрегатор и сравнение цен на электронику в Казахстане",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 execute qaiarzan-db --local --file=./migrations/0001_v3_schema.sql",
+    "db:migrate:remote": "wrangler d1 execute qaiarzan-db --remote --file=./migrations/0001_v3_schema.sql",
+    "db:tables": "wrangler d1 execute qaiarzan-db --remote --command=\"SELECT type, name FROM sqlite_master WHERE type IN ('table','trigger') ORDER BY type, name;\"",
+    "harvest": "node harvester/run.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
