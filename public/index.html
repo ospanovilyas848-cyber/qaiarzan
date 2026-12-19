@@ -1147,7 +1147,8 @@
 
           <div class="alert-box">
             <span style="font-size:13.5px;font-weight:700;">${ico('bell', 18)} Уведомить при цене до:</span>
-            <input type="number" id="alertTargetInput" class="input-sm" style="width:136px;background:#fff;" value="${targetSuggest}" />
+            <input type="number" id="alertTargetInput" class="input-sm" style="width:132px;background:#fff;" value="${targetSuggest}" />
+            <input type="text" id="alertContactInput" class="input-sm" style="width:165px;background:#fff;" placeholder="Telegram ID (опц.)" value="${esc(localStorage.getItem('qa3_tg') || '')}" />
             <button class="btn btn-primary btn-sm" onclick="createPriceAlert(${p.id})">Следить</button>
           </div>
 
@@ -1179,10 +1180,13 @@
 
     window.createPriceAlert = async (productId) => {
       const targetPrice = parseInt(document.getElementById('alertTargetInput')?.value || '0', 10);
+      const contact = (document.getElementById('alertContactInput')?.value || '').trim();
       if (!targetPrice) return showToast('Укажите целевую цену');
-      const res = await fetch('/api/alerts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ productId, targetPrice, city: state.city }) });
-      if (res.ok) { showToast('Подписка сохранена'); refreshAlertsBadge(); }
-      else showToast('Не удалось сохранить (попробуйте завтра после сброса лимита)');
+      if (contact) localStorage.setItem('qa3_tg', contact);
+      const res = await fetch('/api/alerts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ productId, targetPrice, contact, city: state.city }) });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) { showToast(data.tgSent ? 'Подписка сохранена — отправлено в Telegram!' : 'Подписка сохранена'); refreshAlertsBadge(); }
+      else showToast(data.error || 'Не удалось сохранить подписку');
     };
 
     async function refreshAlertsBadge() {

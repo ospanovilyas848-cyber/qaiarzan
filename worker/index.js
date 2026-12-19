@@ -1,5 +1,6 @@
 /**
- * QaiArzan 3.4 — Cloudflare Worker API (D1 + FTS5 + Delta-Only + Enrich API + Dynamic Category Facets + SEO)
+ * QaiArzan 3.5 — Cloudflare Worker API
+ * D1 + FTS5 + Delta-Only Bulk Ingest + Enrich API + Category Facets + Telegram Alerts + SSR SEO/OpenGraph
  */
 import { STORES, STORE_MAP, ALL_CATEGORIES, CAT_MAP } from '../shared/catalog-config.js';
 
@@ -12,7 +13,6 @@ const JSON_HEADERS = {
 
 const OLD_DEFAULT_IMG_PART = '187210n1.webp';
 
-// Какие характеристики показывать в умном фильтре для каждой категории
 const CATEGORY_FACET_KEYS = {
   smartphones: ['Память', 'ОЗУ', 'Цвет', 'Стандарт связи'],
   tablets: ['Память', 'ОЗУ', 'Экран', 'Цвет'],
@@ -49,6 +49,18 @@ function jsonRes(data, status = 200, cacheSeconds = 0) {
   return new Response(JSON.stringify(data), { status, headers });
 }
 
+function escAttr(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtKzt(n) {
+  return Number(n || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' ₸';
+}
+
 function checkAdminAuth(request, env) {
   const secret = env.INGEST_SECRET;
   if (!secret) return { ok: false, res: jsonRes({ error: 'Не задан INGEST_SECRET' }, 500) };
@@ -58,6 +70,88 @@ function checkAdminAuth(request, env) {
   return { ok: true };
 }
 
+// ============================================================================
+// TELEGRAM BOT: ОТПРАВКА УВЕДОМЛЕНИЙ И WEBHOOK (/start -> Chat ID)
+// ============================================================================
+async function sendTelegramMessage(env, chatId, htmlText) {
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const targetChat = String(chatId || env.TELEGRAM_ADMIN_CHAT_ID || '').trim();
+  if (!token || !targetChat || !/^-?\d+$/.test(targetChat)) return { ok: false, reason: 'not_configured' };
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: targetChat,
+        text: htmlText,
+        parse_mode: 'HTML',
+        disable_web_page_preview: false
+      })
+    });
+    const data = await res.json();
+    return { ok: Boolean(data?.ok), data };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
+async function handleTelegramWebhook(request, env, origin) {
+  let update;
+  try { update = await request.json(); } catch { return jsonRes({ ok: true }); }
+
+  const msg = update?.message;
+  if (!msg || !msg.chat?.id) return jsonRes({ ok: true });
+
+  const chatId = String(msg.chat.id);
+  const text = String(msg.text || '').trim();
+  const firstName = escAttr(msg.from?.first_name || 'друг');
+
+  if (text.startsWith('/start') || text.startsWith('/id')) {
+    const reply =
+      `👋 Привет, <b>${firstName}</b>!\n\n` +
+      `Я бот <b>QaiArzan</b> — отслеживаю цены в магазинах Казахстана (Technodom, Sulpak, Белый Ветер, Alser).\n\n` +
+      `🆔 Твой Telegram ID: <code>${chatId}</code>\n` +
+      `<i>(Нажми на цифры выше, чтобы скопировать)</i>\n\n` +
+      `Вставь этот ID в карточке любого товара на сайте <a href="${origin}">${origin}</a> — и я сразу пришлю сообщение, когда цена упадёт!`;
+    await sendTelegramMessage(env, chatId, reply);
+  } else {
+    await sendTelegramMessage(
+      env,
+      chatId,
+      `🆔 Твой Telegram ID для сайта QaiArzan: <code>${chatId}</code>\nОткрыть каталог: ${origin}`
+    );
+  }
+  return jsonRes({ ok: true });
+}
+
+async function handleTelegramSetup(request, env, origin) {
+  const auth = checkAdminAuth(request, env);
+  if (!auth.ok) return auth.res;
+  const token = env.TELEGRAM_BOT_TOKEN;
+  if (!token) return jsonRes({ error: 'Сначала задай секрет: npx wrangler secret put TELEGRAM_BOT_TOKEN' }, 400);
+
+  const webhookUrl = `${origin}/api/telegram/webhook`;
+  const [whRes, meRes] = await Promise.all([
+    fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: webhookUrl, allowed_updates: ['message'] })
+    }).then((r) => r.json()),
+    fetch(`https://api.telegram.org/bot${token}/getMe`).then((r) => r.json())
+  ]);
+
+  return jsonRes({
+    ok: Boolean(whRes?.ok),
+    botUsername: meRes?.result?.username || null,
+    webhookUrl,
+    telegramResponse: whRes
+  });
+}
+
+// ============================================================================
+// ПОИСК (RU / KZ / EN + РАСКЛАДКА + СЛЕНГ + FTS5)
+// ============================================================================
 const EN_TO_RU = {
   q:'й',w:'ц',e:'у',r:'к',t:'е',y:'н',u:'г',i:'ш',o:'щ',p:'з','[':'х',']':'ъ',
   a:'ф',s:'ы',d:'в',f:'а',g:'п',h:'р',j:'о',k:'л',l:'д',';':'ж',"'":'э',
@@ -151,22 +245,19 @@ function isMissingOrPlaceholderImg(imgUrl, categoryId) {
 }
 
 // ============================================================================
-// ADMIN: СПИСОК КАРТОЧЕК БЕЗ ФОТО ИЛИ С КОРОТКИМИ ХАРАКТЕРИСТИКАМИ + ОБОГАЩЕНИЕ
+// ADMIN: THIN / ENRICH API
 // ============================================================================
 async function handleAdminThin(request, url, env) {
   const auth = checkAdminAuth(request, env);
   if (!auth.ok) return auth.res;
 
-  const mode = (url.searchParams.get('mode') || 'all').trim(); // photos | thin | all
+  const mode = (url.searchParams.get('mode') || 'all').trim();
   const limit = Math.min(200, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10)));
   const offset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10));
 
   let cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%') OR p.specs_json = '{}' OR length(p.specs_json) < 45)";
-  if (mode === 'photos') {
-    cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%'))";
-  } else if (mode === 'thin') {
-    cond = "(p.specs_json = '{}' OR length(p.specs_json) < 45)";
-  }
+  if (mode === 'photos') cond = "(p.img_url = '' OR (p.category_id != 'smartphones' AND p.img_url LIKE '%187210n1.webp%'))";
+  else if (mode === 'thin') cond = "(p.specs_json = '{}' OR length(p.specs_json) < 45)";
 
   const [cntRow, listRes] = await Promise.all([
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM master_products p WHERE ${cond}`).first(),
@@ -174,10 +265,8 @@ async function handleAdminThin(request, url, env) {
       `SELECT p.id, p.title, p.brand, p.category_id, p.img_url, p.specs_json,
          (SELECT o.store_id FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_store_id,
          (SELECT o.url FROM store_offers o WHERE o.product_id = p.id ORDER BY o.is_stale ASC, o.id ASC LIMIT 1) AS sample_url
-       FROM master_products p
-       WHERE ${cond}
-       ORDER BY p.offers_count DESC, p.popularity DESC, p.id ASC
-       LIMIT ? OFFSET ?`
+       FROM master_products p WHERE ${cond}
+       ORDER BY p.offers_count DESC, p.popularity DESC, p.id ASC LIMIT ? OFFSET ?`
     ).bind(limit, offset).all()
   ]);
 
@@ -187,15 +276,9 @@ async function handleAdminThin(request, url, env) {
       let specs = {};
       try { specs = JSON.parse(r.specs_json || '{}'); } catch {}
       return {
-        id: r.id,
-        title: r.title,
-        brand: r.brand,
-        categoryId: r.category_id,
-        imgUrl: r.img_url,
-        needsPhoto: isMissingOrPlaceholderImg(r.img_url, r.category_id),
-        specs,
-        storeId: r.sample_store_id || '',
-        url: r.sample_url || ''
+        id: r.id, title: r.title, brand: r.brand, categoryId: r.category_id, imgUrl: r.img_url,
+        needsPhoto: isMissingOrPlaceholderImg(r.img_url, r.category_id), specs,
+        storeId: r.sample_store_id || '', url: r.sample_url || ''
       };
     })
   });
@@ -219,9 +302,7 @@ async function handleAdminEnrich(request, env) {
   const byId = new Map((curRes.results || []).map((r) => [r.id, r]));
 
   const stmts = [];
-  let updatedPhotos = 0;
-  let updatedSpecs = 0;
-  let skipped = 0;
+  let updatedPhotos = 0, updatedSpecs = 0, skipped = 0;
 
   for (const u of updates) {
     const id = parseInt(u.id, 10);
@@ -240,10 +321,7 @@ async function handleAdminEnrich(request, env) {
       const ck = String(k || '').trim().slice(0, 50);
       const cv = String(v || '').trim().slice(0, 140);
       if (!ck || !cv || cv === '-') continue;
-      if (!mergedSpecs[ck]) {
-        mergedSpecs[ck] = cv;
-        addedSpecKeys++;
-      }
+      if (!mergedSpecs[ck]) { mergedSpecs[ck] = cv; addedSpecKeys++; }
       if (Object.keys(mergedSpecs).length >= 18) break;
     }
 
@@ -252,24 +330,14 @@ async function handleAdminEnrich(request, env) {
 
     if (fixPhoto && fixSpecs) {
       const specsText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
-      stmts.push(
-        env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?')
-          .bind(newImg.slice(0, 500), JSON.stringify(mergedSpecs), specsText, id)
-      );
-      updatedPhotos++;
-      updatedSpecs++;
+      stmts.push(env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?').bind(newImg.slice(0, 500), JSON.stringify(mergedSpecs), specsText, id));
+      updatedPhotos++; updatedSpecs++;
     } else if (fixPhoto) {
-      stmts.push(
-        env.DB.prepare('UPDATE master_products SET img_url = ? WHERE id = ?')
-          .bind(newImg.slice(0, 500), id)
-      );
+      stmts.push(env.DB.prepare('UPDATE master_products SET img_url = ? WHERE id = ?').bind(newImg.slice(0, 500), id));
       updatedPhotos++;
     } else {
       const specsText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
-      stmts.push(
-        env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?')
-          .bind(JSON.stringify(mergedSpecs), specsText, id)
-      );
+      stmts.push(env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?').bind(JSON.stringify(mergedSpecs), specsText, id));
       updatedSpecs++;
     }
   }
@@ -279,9 +347,9 @@ async function handleAdminEnrich(request, env) {
 }
 
 // ============================================================================
-// DELTA-ONLY BULK INGEST API v3.4
+// DELTA-ONLY BULK INGEST API v3.5 (+ Авто-уведомления в Telegram при падении цены)
 // ============================================================================
-async function handleBulkIngest(request, env) {
+async function handleBulkIngest(request, env, ctx, origin) {
   const auth = checkAdminAuth(request, env);
   if (!auth.ok) return auth.res;
 
@@ -408,18 +476,12 @@ async function handleBulkIngest(request, env) {
 
       if (needImgFix && needSpecsEnrich) {
         const mergedText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
-        enrichStmts.push(
-          env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?')
-            .bind(it.imgUrl, JSON.stringify(mergedSpecs), mergedText, found.id)
-        );
+        enrichStmts.push(env.DB.prepare('UPDATE master_products SET img_url = ?, specs_json = ?, specs_text = ? WHERE id = ?').bind(it.imgUrl, JSON.stringify(mergedSpecs), mergedText, found.id));
       } else if (needImgFix) {
         enrichStmts.push(env.DB.prepare('UPDATE master_products SET img_url = ? WHERE id = ?').bind(it.imgUrl, found.id));
       } else if (needSpecsEnrich) {
         const mergedText = Object.entries(mergedSpecs).map(([k, v]) => `${k} ${v}`).join(' ').slice(0, 450);
-        enrichStmts.push(
-          env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?')
-            .bind(JSON.stringify(mergedSpecs), mergedText, found.id)
-        );
+        enrichStmts.push(env.DB.prepare('UPDATE master_products SET specs_json = ?, specs_text = ? WHERE id = ?').bind(JSON.stringify(mergedSpecs), mergedText, found.id));
       }
     } else {
       toInsert.push(it);
@@ -504,9 +566,8 @@ async function handleBulkIngest(request, env) {
 
     if (newlyInsertedPids.has(pid)) {
       newHistoryStmts.push(
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO price_history (product_id, day_date, min_price, avg_price, offers_count) VALUES (?, ?, ?, ?, 1)`
-        ).bind(pid, dayDate, it.price, it.price)
+        env.DB.prepare(`INSERT OR IGNORE INTO price_history (product_id, day_date, min_price, avg_price, offers_count) VALUES (?, ?, ?, ?, 1)`)
+          .bind(pid, dayDate, it.price, it.price)
       );
     } else {
       needAggRecalcPids.add(pid);
@@ -518,7 +579,7 @@ async function handleBulkIngest(request, env) {
 
   const pidList = Array.from(needAggRecalcPids);
   if (pidList.length > 0) {
-    const [aggRes, alertsCntRow] = await Promise.all([
+    const [aggRes, alertsRes] = await Promise.all([
       env.DB.prepare(
         `SELECT product_id,
            MIN(CASE WHEN in_stock = 1 THEN price END) AS min_stock_price,
@@ -530,11 +591,21 @@ async function handleBulkIngest(request, env) {
          FROM store_offers WHERE product_id IN (${pidList.map(() => '?').join(',')}) AND is_stale = 0
          GROUP BY product_id`
       ).bind(...pidList).all(),
-      env.DB.prepare("SELECT COUNT(*) AS cnt FROM price_alerts WHERE status = 'active'").first()
+      env.DB.prepare(
+        `SELECT a.id, a.product_id, a.target_price, a.contact, p.title, p.slug
+         FROM price_alerts a JOIN master_products p ON p.id = a.product_id
+         WHERE a.status = 'active' AND a.product_id IN (${pidList.map(() => '?').join(',')})`
+      ).bind(...pidList).all()
     ]);
 
-    const hasActiveAlerts = (alertsCntRow?.cnt || 0) > 0;
+    const activeAlertsByPid = new Map();
+    for (const al of (alertsRes.results || [])) {
+      if (!activeAlertsByPid.has(al.product_id)) activeAlertsByPid.set(al.product_id, []);
+      activeAlertsByPid.get(al.product_id).push(al);
+    }
+
     const updateStmts = [];
+    const tgNotifications = [];
 
     for (const row of (aggRes.results || [])) {
       const minP = row.min_stock_price || row.min_any_price || 0;
@@ -558,20 +629,32 @@ async function handleBulkIngest(request, env) {
         ).bind(row.product_id, dayDate, minP, avgP, row.cnt)
       );
 
-      if (hasActiveAlerts) {
+      const pAlerts = activeAlertsByPid.get(row.product_id) || [];
+      for (const al of pAlerts) {
+        const hit = minP > 0 && minP <= al.target_price;
         updateStmts.push(
           env.DB.prepare(
-            `UPDATE price_alerts
-             SET current_price = ?,
-                 status = CASE WHEN ? <= target_price THEN 'triggered' ELSE status END,
-                 triggered_at = CASE WHEN ? <= target_price AND triggered_at IS NULL THEN ? ELSE triggered_at END
-             WHERE product_id = ? AND status = 'active'`
-          ).bind(minP, minP, minP, nowIso, row.product_id)
+            `UPDATE price_alerts SET current_price = ?, status = ?, triggered_at = ? WHERE id = ?`
+          ).bind(minP, hit ? 'triggered' : 'active', hit ? nowIso : null, al.id)
         );
+        if (hit && env.TELEGRAM_BOT_TOKEN) {
+          const prodLink = `${origin}/?p=${encodeURIComponent(al.slug)}`;
+          tgNotifications.push({
+            chatId: al.contact,
+            text:
+              `🔔 <b>Цена упала! QaiArzan</b>\n\n` +
+              `📦 <b>${escAttr(al.title)}</b>\n` +
+              `💸 Новая цена: <b>${fmtKzt(minP)}</b> (ваша цель: ${fmtKzt(al.target_price)})\n\n` +
+              `👉 <a href="${prodLink}">Открыть сравнение цен</a>`
+          });
+        }
       }
     }
 
     if (updateStmts.length > 0) await env.DB.batch(updateStmts);
+    if (tgNotifications.length > 0 && ctx) {
+      ctx.waitUntil(Promise.allSettled(tgNotifications.map((n) => sendTelegramMessage(env, n.chatId, n.text))));
+    }
   }
 
   const durationMs = Date.now() - startedAt;
@@ -581,9 +664,7 @@ async function handleBulkIngest(request, env) {
         `INSERT INTO ingest_logs (store_id, source_type, received_count, created_products, updated_offers, skipped_count, duration_ms, status, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)`
       ).bind(storeId, sourceType, items.length, toInsert.length, offerStmts.length, skipped + unchangedSkipped, durationMs, nowIso),
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('last_ingest_at', ?, ?)`
-      ).bind(nowIso, nowIso)
+      env.DB.prepare(`INSERT OR REPLACE INTO system_state (key, value, updated_at) VALUES ('last_ingest_at', ?, ?)`).bind(nowIso, nowIso)
     ]);
   }
 
@@ -594,14 +675,14 @@ async function handleBulkIngest(request, env) {
 }
 
 // ============================================================================
-// ПОИСК И КАТАЛОГ + УМНЫЕ КАТЕГОРИЙНЫЕ ФИЛЬТРЫ (FACETS)
+// ПОИСК И КАТАЛОГ + УМНЫЕ КАТЕГОРИЙНЫЕ ФИЛЬТРЫ
 // ============================================================================
 async function handleGetProducts(url, env) {
   const qRaw = (url.searchParams.get('q') || '').trim();
   const cat = (url.searchParams.get('cat') || 'all').trim();
   const brandsParam = (url.searchParams.get('brands') || '').trim();
   const storesParam = (url.searchParams.get('stores') || '').trim();
-  const specParams = url.searchParams.getAll('spec'); // формат: Ключ::Значение
+  const specParams = url.searchParams.getAll('spec');
   const minPriceParam = parseInt(url.searchParams.get('minPrice') || '', 10);
   const maxPriceParam = parseInt(url.searchParams.get('maxPrice') || '', 10);
   const inStockOnly = url.searchParams.get('inStock') !== '0';
@@ -639,7 +720,6 @@ async function handleGetProducts(url, env) {
       binds.push(...bList);
     }
   }
-
   if (storesParam) {
     const sList = storesParam.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 11);
     if (sList.length) {
@@ -647,8 +727,6 @@ async function handleGetProducts(url, env) {
       binds.push(...sList);
     }
   }
-
-  // Фильтрация по характеристикам категории (группируем по ключу: внутри ключа OR, между ключами AND)
   if (specParams.length > 0) {
     const byKey = new Map();
     for (const sp of specParams.slice(0, 24)) {
@@ -661,14 +739,12 @@ async function handleGetProducts(url, env) {
       byKey.get(k).push(v);
     }
     for (const [k, vals] of byKey.entries()) {
-      const jsonPath = `$."${k}"`;
       where.push(`json_extract(p.specs_json, ?) IN (${vals.map(() => '?').join(',')})`);
-      binds.push(jsonPath, ...vals);
+      binds.push(`$."${k}"`, ...vals);
     }
   }
 
   const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
-
   let orderSql = 'ORDER BY p.offers_count DESC, p.popularity DESC, p.id DESC';
   if (ftsQuery && sort === 'popular') orderSql = 'ORDER BY bm25(products_fts, 10.0, 4.0, 2.0, 8.0, 1.0), p.offers_count DESC';
   else if (sort === 'price_asc') orderSql = 'ORDER BY p.min_price ASC, p.offers_count DESC';
@@ -677,18 +753,13 @@ async function handleGetProducts(url, env) {
   else if (sort === 'drop_desc') orderSql = 'ORDER BY p.price_drop_pct DESC, p.offers_count DESC';
 
   const offset = (page - 1) * perPage;
-
-  // Загружаем фасеты характеристик, если выбрана конкретная категория
   const facetKeys = (cat && cat !== 'all' && CATEGORY_FACET_KEYS[cat]) ? CATEGORY_FACET_KEYS[cat] : [];
   const facetPromises = facetKeys.map((k) => {
     const jp = `$."${k}"`;
     return env.DB.prepare(
       `SELECT json_extract(specs_json, ?) AS val, COUNT(*) AS cnt
-       FROM master_products
-       WHERE category_id = ? AND in_stock = 1 AND json_extract(specs_json, ?) IS NOT NULL AND json_extract(specs_json, ?) != ''
-       GROUP BY val
-       ORDER BY cnt DESC
-       LIMIT 10`
+       FROM master_products WHERE category_id = ? AND in_stock = 1 AND json_extract(specs_json, ?) IS NOT NULL AND json_extract(specs_json, ?) != ''
+       GROUP BY val ORDER BY cnt DESC LIMIT 10`
     ).bind(jp, cat, jp, jp).all().then((r) => ({ key: k, values: (r.results || []).filter((x) => x.val) }));
   });
 
@@ -711,7 +782,6 @@ async function handleGetProducts(url, env) {
   const total = countRow ? countRow.cnt : 0;
   const catCounts = {};
   for (const r of (catCountsRes.results || [])) catCounts[r.category_id] = r.cnt;
-  const specFacets = facetResults.filter((f) => f.values && f.values.length >= 2);
 
   return jsonRes({
     items: (listRes.results || []).map(mapProductRow),
@@ -720,10 +790,12 @@ async function handleGetProducts(url, env) {
       totalProducts: totalProdsRow ? totalProdsRow.cnt : 0,
       totalOffers: totalOffersRow ? totalOffersRow.cnt : 0,
       multiStoreProducts: multiRow ? multiRow.cnt : 0,
-      lastSync: lastSyncRow ? lastSyncRow.value : null
+      lastSync: lastSyncRow ? lastSyncRow.value : null,
+      telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN),
+      telegramBot: env.TELEGRAM_BOT_USERNAME || ''
     },
     brands: brandsRes.results || [],
-    specFacets,
+    specFacets: facetResults.filter((f) => f.values && f.values.length >= 2),
     catCounts
   }, 200, 15);
 }
@@ -775,6 +847,81 @@ async function handleGetProductDetail(idOrSlug, env) {
   return jsonRes(data, 200, 10);
 }
 
+// ============================================================================
+// SSR SEO + OPENGRAPH + JSON-LD PRODUCT (Для Google, Яндекса, Telegram, WhatsApp)
+// ============================================================================
+async function handleSeoHtml(request, url, env) {
+  const assetRes = await env.ASSETS.fetch(request);
+  const contentType = assetRes.headers.get('content-type') || '';
+  if (!contentType.includes('text/html')) return assetRes;
+
+  const pSlug = (url.searchParams.get('p') || '').trim();
+  const catId = (url.searchParams.get('cat') || '').trim();
+  if (!pSlug && (!catId || !CAT_MAP[catId])) return assetRes;
+
+  let html = await assetRes.text();
+  let pageTitle = 'QaiArzan — Сравнение цен в Казахстане';
+  let pageDesc = 'Сравнение актуальных цен на электронику и бытовую технику в магазинах Казахстана.';
+  let ogImage = '';
+  let jsonLd = null;
+
+  try {
+    if (pSlug) {
+      const isNum = /^\d+$/.test(pSlug);
+      const prod = await env.DB.prepare(
+        isNum ? 'SELECT * FROM master_products WHERE id = ?' : 'SELECT * FROM master_products WHERE slug = ?'
+      ).bind(isNum ? parseInt(pSlug, 10) : pSlug).first();
+
+      if (prod) {
+        pageTitle = `${prod.title} — от ${fmtKzt(prod.min_price)} | QaiArzan РК`;
+        pageDesc = `Сравнить цены на ${prod.title} в Казахстане: от ${fmtKzt(prod.min_price)} (${prod.offers_count} предл.). Актуальное наличие и история цен.`;
+        ogImage = prod.img_url || '';
+        jsonLd = {
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: prod.title,
+          image: prod.img_url ? [prod.img_url] : undefined,
+          brand: { '@type': 'Brand', name: prod.brand },
+          sku: prod.mpn || String(prod.id),
+          offers: {
+            '@type': 'AggregateOffer',
+            priceCurrency: 'KZT',
+            lowPrice: prod.min_price,
+            highPrice: prod.max_price || prod.min_price,
+            offerCount: prod.offers_count || 1,
+            availability: prod.in_stock === 1 ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
+            url: url.href
+          }
+        };
+      }
+    } else if (catId && CAT_MAP[catId]) {
+      const cName = CAT_MAP[catId];
+      pageTitle = `${cName} — сравнение цен в Казахстане | QaiArzan`;
+      pageDesc = `Актуальные цены на ${cName.toLowerCase()} в Technodom, Sulpak, Белый Ветер, Alser. Фильтры по характеристикам и поиск лучшей цены в РК.`;
+    }
+  } catch {}
+
+  const extraHead = [
+    `<meta property="og:type" content="${pSlug ? 'product' : 'website'}" />`,
+    `<meta property="og:site_name" content="QaiArzan" />`,
+    `<meta property="og:title" content="${escAttr(pageTitle)}" />`,
+    `<meta property="og:description" content="${escAttr(pageDesc)}" />`,
+    `<meta property="og:url" content="${escAttr(url.href)}" />`,
+    ogImage ? `<meta property="og:image" content="${escAttr(ogImage)}" />` : '',
+    `<link rel="canonical" href="${escAttr(url.href)}" />`,
+    jsonLd ? `<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/<\/script/gi, '<\\/script')}</script>` : ''
+  ].filter(Boolean).join('\n  ');
+
+  html = html
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${escAttr(pageTitle)}</title>`)
+    .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${escAttr(pageDesc)}" />`)
+    .replace('</head>', `  ${extraHead}\n</head>`);
+
+  const headers = new Headers(assetRes.headers);
+  headers.set('Cache-Control', 'public, max-age=120');
+  return new Response(html, { status: assetRes.status, headers });
+}
+
 async function handleSitemap(origin, env) {
   const rows = await env.DB.prepare(
     'SELECT slug, updated_at FROM master_products ORDER BY offers_count DESC, popularity DESC, id DESC LIMIT 10000'
@@ -799,7 +946,7 @@ async function handleSitemap(origin, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: JSON_HEADERS });
 
     const url = new URL(request.url);
@@ -816,9 +963,16 @@ export default {
       try {
         if (pathname === '/api/health') {
           const row = await env.DB.prepare("SELECT value FROM system_state WHERE key = 'schema_version'").first();
-          return jsonRes({ ok: true, version: '3.4.0', schema: row ? row.value : 'unknown' });
+          return jsonRes({
+            ok: true,
+            version: '3.5.0',
+            schema: row ? row.value : 'unknown',
+            telegram: Boolean(env.TELEGRAM_BOT_TOKEN)
+          });
         }
-        if (pathname === '/api/admin/ingest' && request.method === 'POST') return await handleBulkIngest(request, env);
+        if (pathname === '/api/telegram/webhook' && request.method === 'POST') return await handleTelegramWebhook(request, env, origin);
+        if (pathname === '/api/admin/telegram-setup' && request.method === 'POST') return await handleTelegramSetup(request, env, origin);
+        if (pathname === '/api/admin/ingest' && request.method === 'POST') return await handleBulkIngest(request, env, ctx, origin);
         if (pathname === '/api/admin/thin' && request.method === 'GET') return await handleAdminThin(request, url, env);
         if (pathname === '/api/admin/enrich' && request.method === 'POST') return await handleAdminEnrich(request, env);
         if (pathname === '/api/products' && request.method === 'GET') return await handleGetProducts(url, env);
@@ -843,26 +997,41 @@ export default {
 
         if (pathname === '/api/alerts' && request.method === 'GET') {
           const res = await env.DB.prepare(
-            `SELECT a.*, p.title AS product_title, p.img_url, p.min_price AS live_min_price
+            `SELECT a.*, p.title AS product_title, p.slug AS product_slug, p.img_url, p.min_price AS live_min_price
              FROM price_alerts a JOIN master_products p ON p.id = a.product_id ORDER BY a.id DESC LIMIT 50`
           ).all();
-          return jsonRes({ alerts: res.results || [] });
+          return jsonRes({
+            alerts: res.results || [],
+            telegramEnabled: Boolean(env.TELEGRAM_BOT_TOKEN),
+            telegramBot: env.TELEGRAM_BOT_USERNAME || ''
+          });
         }
 
         if (pathname === '/api/alerts' && request.method === 'POST') {
           const b = await request.json();
           const pid = parseInt(b.productId, 10);
           const target = parseInt(b.targetPrice, 10);
+          const contact = String(b.contact || '').trim().slice(0, 80);
           if (!pid || !target || target < 500) return jsonRes({ error: 'Неверные параметры подписки' }, 400);
-          const p = await env.DB.prepare('SELECT id, min_price FROM master_products WHERE id = ?').bind(pid).first();
+          const p = await env.DB.prepare('SELECT id, title, slug, min_price FROM master_products WHERE id = ?').bind(pid).first();
           if (!p) return jsonRes({ error: 'Товар не найден' }, 404);
           const nowIso = new Date().toISOString();
           const status = p.min_price <= target ? 'triggered' : 'active';
           await env.DB.prepare(
             `INSERT INTO price_alerts (product_id, target_price, current_price, contact, city, status, created_at, triggered_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(pid, target, p.min_price, String(b.contact || '').slice(0, 80), String(b.city || 'Балхаш').slice(0, 40), status, nowIso, status === 'triggered' ? nowIso : null).run();
-          return jsonRes({ ok: true, status });
+          ).bind(pid, target, p.min_price, contact, String(b.city || 'Балхаш').slice(0, 40), status, nowIso, status === 'triggered' ? nowIso : null).run();
+
+          let tgSent = false;
+          if (env.TELEGRAM_BOT_TOKEN && (contact || env.TELEGRAM_ADMIN_CHAT_ID)) {
+            const link = `${origin}/?p=${encodeURIComponent(p.slug)}`;
+            const msgText = status === 'triggered'
+              ? `🔔 <b>Цена уже достигла цели!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💸 Сейчас: <b>${fmtKzt(p.min_price)}</b> (цель: ${fmtKzt(target)})\n👉 <a href="${link}">Открыть на QaiArzan</a>`
+              : `✅ <b>Подписка на цену активна!</b>\n\n📦 <b>${escAttr(p.title)}</b>\n💰 Текущая цена: ${fmtKzt(p.min_price)}\n🎯 Сообщим, когда упадёт до: <b>${fmtKzt(target)}</b>\n👉 <a href="${link}">Карточка товара</a>`;
+            const tgRes = await sendTelegramMessage(env, contact, msgText);
+            tgSent = tgRes.ok;
+          }
+          return jsonRes({ ok: true, status, tgSent });
         }
 
         const delAlert = pathname.match(/^\/api\/alerts\/(\d+)$/);
@@ -913,8 +1082,13 @@ export default {
       }
     }
 
-    if (env.ASSETS) return env.ASSETS.fetch(request);
-    return new Response('QaiArzan 3.4 API ready', { status: 200 });
+    if (env.ASSETS) {
+      if (pathname === '/' || pathname === '/index.html') {
+        return await handleSeoHtml(request, url, env);
+      }
+      return env.ASSETS.fetch(request);
+    }
+    return new Response('QaiArzan 3.5 API ready', { status: 200 });
   },
 
   async scheduled(event, env, ctx) {

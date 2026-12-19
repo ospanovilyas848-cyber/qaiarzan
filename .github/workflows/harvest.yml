@@ -2,7 +2,7 @@ name: QaiArzan Auto-Harvest Prices
 
 on:
   schedule:
-    # Автоматическое обновление цен каждые 4 часа круглосуточно
+    # 2 раза в сутки (09:15 и 21:15 по времени Казахстана)
     - cron: '15 4,16 * * *'
   workflow_dispatch:
     inputs:
@@ -39,3 +39,11 @@ jobs:
           PAGES="${{ github.event.inputs.pages || '5' }}"
           STORES="${{ github.event.inputs.stores || 'technodom,sulpak,shopkz,alser' }}"
           node harvester/run.js --live --stores="$STORES" --pages="$PAGES"
+
+      - name: Auto-enrich missing photos and specs
+        env:
+          QAIARZAN_API_URL: ${{ secrets.QAIARZAN_API_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+        run: |
+          node harvester/enrich.js --photos-only
+          node harvester/enrich.js --deep --limit=35
